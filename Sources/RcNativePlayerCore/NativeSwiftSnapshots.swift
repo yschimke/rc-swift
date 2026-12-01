@@ -26,7 +26,7 @@ public enum NativeSwiftPathCommand {
 
 /// A path command token as the wire spells it: the command id in a quiet NaN's payload.
 func pathCommandWord(_ command: Int) -> UInt32 {
-  0x7fc0_0000 | UInt32(command)
+  NativeSwiftFloatExpression.referenceWord(UInt32(command))
 }
 
 /// The themes a host can request and a `THEME` operation can scope to: every value AndroidX defines.
@@ -307,11 +307,20 @@ public struct NativeSwiftDocumentSnapshot: Sendable {
   /// measured from now (its long argument has no value, e.g. after the host cleared it) also
   /// sets it, so this can change from one snapshot to the next.
   public let needsWallClockRefresh: Bool
-  /// Components whose measured geometry a document binds to a float.
+  /// Components whose measured geometry a document binds to a float, and the scrolls whose
+  /// published maximum offset or content length the document reads; a host measures a scroll in
+  /// `NativeSwiftMeasuredSize.scroll`.
   ///
   /// Empty for almost every document, and that is the point: a host only has to measure and feed
   /// back what is named here, so the refinement costs nothing where nothing depends on it.
   public let boundComponents: Set<Int>
+  /// The components in ``boundComponents`` whose measured width or height the document binds. A
+  /// frame resolved before layout estimates those, so a host refines it whenever this is not
+  /// empty; a document that only reads scroll extents needs no refinement while they hold.
+  public let sizeBoundComponents: Set<Int>
+  /// The scrolls in ``boundComponents``: a host lays these out before measuring, so their extents
+  /// come from the current pass.
+  public let measuredScrolls: Set<Int>
   /// Layout transition specifications declared by the document, keyed by animation id.
   public let animationSpecs: [Int: NativeSwiftAnimationSpec]
   /// Animation ids in declaration order, for truthful operation-record observations.
@@ -501,9 +510,15 @@ public struct NativeSwiftNodeSnapshot: Sendable {
   /// The scroll offset, resolved from the document's float at snapshot time. Zero until the document
   /// or a gesture moves it.
   public let scrollOffset: Float
-  /// How far the scroll may travel, from the modifier's own maximum. Zero means the document
-  /// has not had its measured travel written yet; a renderer can derive it from content measurement.
+  /// How far the scroll may travel, from the modifier's own maximum. Zero until a host's layout
+  /// publishes it (``NativeSwiftScrollMeasurement``), which hosts do only when something reads it.
   public let scrollMaximum: Float
+  /// The variable a host's layout loads ``scrollMaximum`` into.
+  public let scrollMaxID: Int?
+  /// The variable a host's layout loads the content's length into: AndroidX's notch maximum.
+  public let scrollNotchMaxID: Int?
+  /// Set when a touch expression drags this scroll; its travel stops where the last child starts.
+  public let scrollHasTouchExpression: Bool
   /// The marquee modifier this component carries, or nil. A marquee is a scroll the clock drives:
   /// like a scroll it moves the paint, not the layout, and the corpus reads its offset as `scroll_x`.
   public let marquee: NativeSwiftMarqueeSnapshot?
@@ -586,10 +601,13 @@ public struct NativeSwiftGraphicsLayerSnapshot: Sendable, Equatable {
 public struct NativeSwiftMeasuredSize: Sendable, Equatable {
   public let width: Float
   public let height: Float
+  /// Set for a scroll: what its layout measured along its axis.
+  public let scroll: NativeSwiftScrollMeasurement?
 
-  public init(width: Float, height: Float) {
+  public init(width: Float, height: Float, scroll: NativeSwiftScrollMeasurement? = nil) {
     self.width = width
     self.height = height
+    self.scroll = scroll
   }
 }
 
@@ -685,8 +703,8 @@ public struct NativeSwiftDrawCommandSnapshot: Sendable, Equatable {
     }
   }
 
-  /// Compares commands with NaN-safe float equality so an unchanged NaN sentinel (such as
-  /// `DrawTextAnchored`'s unset `panY`) does not trigger unnecessary canvas redraws.
+  /// NaN-safe float equality, so an unchanged NaN sentinel (`DrawTextAnchored`'s unset `panY`)
+  /// does not redraw; text by code units, so a change of Unicode form does.
   public static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.kind == rhs.kind
       && lhs.values.count == rhs.values.count
@@ -708,7 +726,7 @@ public struct NativeSwiftDrawCommandSnapshot: Sendable, Equatable {
       && lhs.filterQuality == rhs.filterQuality
       && lhs.usesComponentGeometry == rhs.usesComponentGeometry
       && lhs.gradient == rhs.gradient
-      && lhs.text == rhs.text
+      && NativeSwiftKotlinEquality.sameCodeUnits(lhs.text, rhs.text)
       && lhs.textSize == rhs.textSize
       && lhs.textFlags == rhs.textFlags
       && lhs.unsetValueIndices == rhs.unsetValueIndices

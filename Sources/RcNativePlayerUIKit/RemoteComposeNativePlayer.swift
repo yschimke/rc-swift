@@ -250,78 +250,6 @@
     let wallClock: NativeSwiftWallClock?
   }
 
-  /// A named value a new session starts from, by the name the document declares it under.
-  struct NativeStartingValue: Equatable {
-    let name: String
-    let value: NativeSwiftNamedValue
-
-    /// `values`, then `later`, without an earlier entry for a name `later` sets again. Entries of
-    /// one name within `later` are all kept, in order, so the last of them is the value applied.
-    /// Linear: one set of the later names, one pass over each list.
-    static func merging(_ values: [Self], with later: [Self]) -> [Self] {
-      let names = Set(later.map(\.name))
-      return values.filter { !names.contains($0.name) } + later
-    }
-  }
-
-  /// A value the seeding host wrote to a name, or its clear of the name (nil), and which of its
-  /// writes to that name it was.
-  private struct NativeHostValue: Equatable {
-    let value: NativeSwiftNamedValue?
-    /// The player's count of the host's writes to the name when this one reached it
-    /// (`hostWriteCounts`).
-    let writeNumber: UInt64
-  }
-
-  /// What a session over the same bytes starts from.
-  private struct NativeCarriedValues {
-    static let none = NativeCarriedValues(values: [], takenHostWrites: [:])
-    /// Applied, in order, before its first frame.
-    let values: [NativeStartingValue]
-    /// The seeding host's write of each name the sessions so far took — through `submit`, or
-    /// from a seed — keyed as every per-name record is (`NativeHostNameKey`). A seed value is not
-    /// applied again when it is that same write: the session's own value, which the document may
-    /// have changed since, is newer. It is applied when the host has written the name since, even
-    /// back to an equal value.
-    let takenHostWrites: [String: NativeHostValue]
-
-    /// These values keyed by the names `declarations` declares them under. Idempotent: a declared
-    /// name resolves to itself. Two host names that resolve to one variable leave no host value
-    /// for it — their write counts are not comparable — so the seed's write of it is applied.
-    /// O(n log n) in the number of names, once per open.
-    func keyed(by declarations: NativeSwiftNamedVariableDeclarations) -> NativeCarriedValues {
-      var keyedHostWrites: [String: NativeHostValue] = [:]
-      var collided: Set<String> = []
-      for name in takenHostWrites.keys.sorted() {
-        let key = NativeHostNameKey.key(name, by: declarations)
-        if keyedHostWrites[key] != nil || collided.contains(key) {
-          keyedHostWrites[key] = nil
-          collided.insert(key)
-        } else {
-          keyedHostWrites[key] = takenHostWrites[name]
-        }
-      }
-      return NativeCarriedValues(
-        values: values.map {
-          NativeStartingValue(
-            name: NativeHostNameKey.key($0.name, by: declarations), value: $0.value)
-        },
-        takenHostWrites: keyedHostWrites)
-    }
-  }
-
-  /// The one rule every per-name record of the player uses — host write counts, host values, seed
-  /// and cleared names, carried, left-out and failed values: the name the document declares,
-  /// once its declarations are known ("shown" and "USER:shown" can be one variable, as the Kotlin
-  /// player resolves a host name), otherwise the name as written.
-  enum NativeHostNameKey {
-    static func key(
-      _ name: String, by declarations: NativeSwiftNamedVariableDeclarations?
-    ) -> String {
-      declarations?.declaredName(for: name) ?? name
-    }
-  }
-
   /// A starting value a reopened session was opened without, and why.
   private struct NativeLeftOutValue {
     let value: NativeStartingValue
@@ -381,6 +309,16 @@
     }
 
     var hasOutstandingInput: Bool { activity == .input || !inputs.isEmpty }
+    /// Whether a move to the background must reopen the bytes: input other than a scroll layout is
+    /// queued or applying. The document view offers a dropped scroll layout again on activation.
+    var needsReopenAfterBackground: Bool {
+      (activity == .input && !isApplyingScrollLayout) || queuesInputThatInstallsAFrame
+    }
+    /// Whether queued input will install a frame of its own. A scroll layout may bring none, so a
+    /// frame queued behind only scroll layouts is installed rather than skipped.
+    var queuesInputThatInstallsAFrame: Bool { inputs.contains { !$0.input.isScrollLayout } }
+    /// Whether the input being applied is a scroll layout.
+    var isApplyingScrollLayout = false
 
     var isBusy: Bool { activity != .idle || !inputs.isEmpty || pendingFrame != nil }
 
@@ -790,9 +728,13 @@
     /// tests use it to move the scene to the background while an input is in flight.
     var isApplyingInput: Bool { openPresentation?.activity == .input }
 
-    /// Whether the open session has input in flight or queued — what makes a move to the background
-    /// reopen the bytes on activation. A test hook, like ``isApplyingInput``.
+    /// Whether the open session has input in flight or queued. A test hook, like
+    /// ``isApplyingInput``.
     var hasOutstandingInput: Bool { openPresentation?.hasOutstandingInput ?? false }
+
+    /// How many inputs the open session has queued, not counting one it is applying. A test hook,
+    /// like ``isApplyingInput``: it shows consecutive scroll layouts queue as one.
+    var queuedInputCount: Int { openPresentation?.inputs.count ?? 0 }
 
     /// The named values the open session holds from a write (see `writtenNamedValues` on the
     /// core), empty with no open session. A test hook, like ``isApplyingInput``: it shows what a
@@ -816,6 +758,21 @@
     /// Called with each input the open session applied. A test hook: it counts the writes a
     /// session took.
     var onInputApplied: ((NativePlayerEngine.Input) -> Void)?
+
+    /// Queues `input` as the document view or a host would. A test hook: it queues input behind
+    /// input in one main-actor turn.
+    @discardableResult
+    func enqueueForTesting(_ input: NativePlayerEngine.Input) -> Bool {
+      enqueue(input, reply: nil)
+    }
+
+    /// How many frames the player has installed. A test hook: it tells an installed frame from one
+    /// only judged.
+    private(set) var installedFrameCount = 0
+
+    /// The resolves and session copies the open session's frames cost, nil with no open session.
+    /// A test hook: it counts what a scroll layout costs.
+    var sessionWorkCount: NativeSessionWorkCount? { openPresentation?.engine.workCount }
 
     /// The open session that accepts input, whether or not an error is showing.
     private var openPresentation: NativePlayerPresentation? {
@@ -876,13 +833,13 @@
         await pump?.value
         let failedWrites = failed ? presentation.failedWrites : [:]
         let written = await presentation.engine.writtenNamedValues().map {
-          NativeStartingValue(name: $0.name, value: $0.value)
+          NativeStartingValue(name: $0.name, namedValue: $0.value)
         }
         // A write of a left-out name replaces it, even one that failed; then neither a written nor
         // a left-out value that failed the session is handed on.
         return NativeCarriedValues(
           values: NativeStartingValue.merging(presentation.leftOut, with: written).filter {
-            failedWrites[$0.name] != $0.value
+            failedWrites[$0.name] != $0.namedValue
           },
           takenHostWrites: presentation.takenHostWrites)
       }
@@ -941,32 +898,11 @@
       // Every name below is keyed by one rule (`NativeHostNameKey`): by the declarations a session
       // over these bytes read, when one has, and re-keyed by the prepared document's below.
       let declarations = documentDeclarations
-      let seed = (namedValueSeed?() ?? []).map { entry in
-        let name = NativeHostNameKey.key(entry.name, by: declarations)
-        let seedWrite = NativeHostValue(
-          value: entry.value?.coreValue, writeNumber: hostWriteCounts[name] ?? 0)
-        return (name: name, seedWrite: seedWrite)
-      }
+      let seed = NativeHostValue.seedWrites(
+        namedValueSeed?() ?? [], by: declarations, hostWriteCounts: hostWriteCounts)
       // A reopen that supersedes this open before it presents starts from the same values.
       let startingValues = Task {
-        let carriedAsWritten = await carried?.value ?? .none
-        let carried = declarations.map { carriedAsWritten.keyed(by: $0) } ?? carriedAsWritten
-        var seeded: [NativeStartingValue] = []
-        var clearedNames: Set<String> = []
-        var takenHostWrites = carried.takenHostWrites
-        for (name, seedWrite) in seed where carried.takenHostWrites[name] != seedWrite {
-          if let value = seedWrite.value {
-            seeded.append(NativeStartingValue(name: name, value: value))
-          } else {
-            clearedNames.insert(name)
-          }
-          takenHostWrites[name] = seedWrite
-        }
-        return NativeCarriedValues(
-          values: NativeStartingValue.merging(
-            carried.values.filter { !clearedNames.contains($0.name) },
-            with: seeded),
-          takenHostWrites: takenHostWrites)
+        await (carried?.value ?? .none).reopened(keyedBy: declarations, seed: seed)
       }
       carriedNamedValues = startingValues
       // Reduce Motion stops the frames a visibility animation needs, so it lands at once instead.
@@ -1000,10 +936,10 @@
             for (name, value) in initialByName {
               // The host cleared it in a reopen's seed before any session presented: the
               // document's own value, not the one the first open was handed.
-              if let host = takenHostWrites[name], host.value == nil { continue }
-              initialStarting.append(NativeStartingValue(name: name, value: value))
+              if let host = takenHostWrites[name], host.writtenValue == nil { continue }
+              initialStarting.append(NativeStartingValue(name: name, namedValue: value))
               if takenHostWrites[name] == nil {
-                takenHostWrites[name] = NativeHostValue(value: value, writeNumber: 0)
+                takenHostWrites[name] = NativeHostValue(writtenValue: value, writeNumber: 0)
               }
             }
             startedFrom = NativeCarriedValues(
@@ -1021,7 +957,7 @@
             let (engine, frame) = try await NativePlayerEngine.open(
               prepared: prepared, hostDensity: hostDensity, hostFontScale: hostFontScale,
               wallClock: wallClock, visibilityAnimations: visibilityAnimations,
-              namedValues: namedValues.map { (name: $0.name, value: $0.value) })
+              namedValues: namedValues.map { (name: $0.name, value: $0.namedValue) })
             try Task.checkCancellation()
             onFirstFrameModelBuilt?()
             let model = try NativeDocument(
@@ -1374,22 +1310,37 @@
     /// Queue `input` behind the open session's pending work. `reply` is called exactly once:
     /// `.deferred` while the document is opening, the scene is in the background or the queue is
     /// full, and `.refused` when no document will open.
+    /// Returns whether the input was queued.
+    @discardableResult
     private func enqueue(
       _ input: NativePlayerEngine.Input, hostWrite: UInt64? = nil,
       reply: ((RemoteComposeNativeInputAdmission) -> Void)?
-    ) {
+    ) -> Bool {
       guard let presentation = openPresentation else {
         reply?(isOpeningDocument ? .deferred : .refused)
-        return
+        return false
       }
       guard isSceneActive,
         presentation.inputs.append(
-          NativePendingInput(input: input, reply: reply, hostWrite: hostWrite))
+          NativePendingInput(input: input, reply: reply, hostWrite: hostWrite),
+          mergingWithLast: Self.coalescedScrollLayouts)
       else {
         reply?(.deferred)
-        return
+        return false
       }
       startPump(for: presentation)
+      return true
+    }
+
+    /// `earlier` and `later` as one queued input when both are scroll layouts, which nobody
+    /// awaits: the engine then loads them in order with at most one resolve.
+    private static func coalescedScrollLayouts(
+      _ earlier: NativePendingInput, _ later: NativePendingInput
+    ) -> NativePendingInput? {
+      guard earlier.reply == nil, later.reply == nil,
+        let input = earlier.input.coalescing(later.input)
+      else { return nil }
+      return NativePendingInput(input: input, reply: nil, hostWrite: nil)
     }
 
     private func startPump(for presentation: NativePlayerPresentation) {
@@ -1415,6 +1366,7 @@
           if scheduledFramePending { requestScheduledFrame() }
         } else if let pending = presentation.inputs.popFirst() {
           presentation.activity = .input
+          presentation.isApplyingScrollLayout = pending.input.isScrollLayout
           // The queue has room for one more input: wake one write waiting for it, not every one,
           // or `n` waiting writes would cost about `n²/2` offers. Once it is empty, wake them all,
           // so a woken write that gave up instead cannot leave the others waiting.
@@ -1551,7 +1503,7 @@
         if value == nil { presentation.leftOut.removeAll { $0.name == declared } }
         if let writeNumber = pending.hostWrite {
           presentation.takenHostWrites[declared] = NativeHostValue(
-            value: value, writeNumber: writeNumber)
+            writtenValue: value, writeNumber: writeNumber)
         }
       case .failed:
         if let value {
@@ -1577,10 +1529,10 @@
     ) -> NativeInputOutcome {
       let outcome: NativeInputOutcome = update.accepted ? .accepted : .declined
       do {
-        let queued = !presentation.inputs.isEmpty
-        if queued, !Self.isNamedWrite(input) {
-          // A newer input will install its own frame; validate and deliver this input's events in
-          // order without building and discarding an intermediate NativeDocument.
+        let supersededByQueuedInput = presentation.queuesInputThatInstallsAFrame
+        guard let frame = update.frame, !supersededByQueuedInput || Self.isNamedWrite(input) else {
+          // No frame (a scroll layout the screen already shows), or a queued input will install
+          // its own: deliver the events without building this frame.
           var budget = NativeFrameBudget()
           try validateEvents(update.events, budget: &budget)
           dispatch(update.events, generation: generation)
@@ -1590,13 +1542,15 @@
         // value breaks a limit is the one refused (and kept out of the next session), not the input
         // after it, whatever happens to be queued.
         let model = try NativeDocument(
-          frame: update.frame, timeSeconds: update.timeSeconds, limits: executionLimits,
+          frame: frame, timeSeconds: update.timeSeconds, limits: executionLimits,
           androidCompatibility: androidCompatibility)
         try validateExecution(model, events: update.events)
         try validate(model)
         guard generation == self.generation else { return outcome }
         // Checked again: `validate` calls the host's diagnostics handler, which may queue input.
-        if presentation.inputs.isEmpty { try install(model, for: presentation) }
+        if !presentation.queuesInputThatInstallsAFrame {
+          try install(model, for: presentation)
+        }
         dispatch(update.events, generation: generation)
         return outcome
       } catch {
@@ -1694,13 +1648,14 @@
     ) throws {
       try presentation.resources.activateFonts(replacing: installedResources)
       installedResources = presentation.resources
+      let sessionChanged = openPresentation !== presentation
       // Before the view update, so a callback it raises already finds this session.
       state = .presenting(presentation)
       // The session renders again with every value it holds, so none of them still fails it.
       presentation.failedWrites = [:]
       if documentView?.update(
-        document: model, resources: presentation.resources, customComponents: customComponents)
-        != true
+        document: model, resources: presentation.resources, customComponents: customComponents,
+        sessionChanged: sessionChanged) != true
       {
         let nextView = NativeDocumentView(
           document: model,
@@ -1721,6 +1676,9 @@
             }
             self.performCustomReturn(
               componentID: componentID, propertyID: propertyID, value: value)
+          },
+          onScrollLayout: { [weak self] handOff in
+            self?.enqueue(.scrollLayout(handOff), reply: nil) ?? false
           })
         replaceDocumentView(with: nextView)
       }
@@ -1729,6 +1687,7 @@
       wakeCountdown.reset(after: frameSchedule.wakeAfter)
       errorLabel.isHidden = true
       updateFrameDriver()
+      installedFrameCount += 1
     }
 
     private func show(error: Error, retaining presentation: NativePlayerPresentation?) {
@@ -1986,8 +1945,8 @@
       let reopen: Bool
       switch state {
       case .loading, .awaitingForeground: reopen = true
-      case .presenting(let presentation): reopen = presentation.hasOutstandingInput
-      case .failed(let presentation): reopen = presentation?.hasOutstandingInput ?? false
+      case .presenting(let presentation): reopen = presentation.needsReopenAfterBackground
+      case .failed(let presentation): reopen = presentation?.needsReopenAfterBackground ?? false
       case .idle: reopen = false
       }
       animationTimeline.pause(at: clock.now())
@@ -2011,7 +1970,9 @@
       } else {
         updateFrameDriver()
       }
-      // Input refused for the background may be taken now, or deferred to the reopen.
+      // Input refused for the background may be taken now, or deferred to the reopen; a scroll
+      // layout refused or dropped with the background's work is offered again.
+      documentView?.offerScrollLayoutAgain()
       inputAvailability.signal()
     }
   }

@@ -4,7 +4,7 @@ import CoreText
 import Darwin
 import QuartzCore
 #if canImport(RcNativePlayerCore)
-  @_spi(Conformance) import RcNativePlayerCore
+  @_spi(Conformance) @_spi(RemoteComposeController) import RcNativePlayerCore
 #endif
 #if canImport(RcPlayerAppleFonts)
   import RcPlayerAppleFonts
@@ -157,6 +157,7 @@ struct NativeMacInputStep: Decodable {
 /// The scroll a touch sequence picked up. Its starting offset and point stay fixed for the whole
 /// sequence, so two move samples at -40 and -80 produce offsets 40 and 80 rather than 40 and 120.
 private struct NativeMacScrollDrag {
+  let componentID: Int
   let positionID: Int
   let direction: NativeSwiftScrollDirection
   let startPoint: CGPoint
@@ -200,6 +201,7 @@ private struct NativeMacStateTransition {
 }
 
 private struct NativeMacScrollTarget {
+  let componentID: Int
   let positionID: Int
   let direction: NativeSwiftScrollDirection
   let offset: Float
@@ -228,7 +230,7 @@ private struct NativeMacInputReplay {
   /// live view's own gesture path hands them to the host.
   mutating func consume(
     _ step: NativeMacInputStep, session: NativeSwiftDocumentSession, view: NativeMacDocumentView,
-    onEvent: (NativeSwiftEvent) -> Void
+    wallClock: NativeSwiftWallClock, onEvent: (NativeSwiftEvent) -> Void
   ) throws -> Bool {
     func publishPointer() {
       _ = session.setFloat(Float(step.point.x), forID: NativeSwiftSystemVariables.touchX)
@@ -250,10 +252,15 @@ private struct NativeMacInputReplay {
       publishPointer()
       if let target = view.scrollTarget(at: step.point) {
         handledByScroll = true
+        // A settling scroll is caught where the settle has it now, not at the last frame drawn.
+        let offset =
+          session.catchScroll(componentID: target.componentID, timeSeconds: step.at)
+          ?? target.offset
         scroll = .dragging(
           NativeMacScrollDrag(
-            positionID: target.positionID, direction: target.direction, startPoint: step.point,
-            startOffset: target.offset, currentOffset: target.offset, maximum: target.maximum))
+            componentID: target.componentID, positionID: target.positionID,
+            direction: target.direction, startPoint: step.point, startOffset: offset,
+            currentOffset: offset, maximum: target.maximum))
       } else {
         scroll = .idle
       }
@@ -275,7 +282,15 @@ private struct NativeMacInputReplay {
         handledByScroll = true
         let fingerVelocity = Float(
           activeDrag.direction == .horizontal ? step.velocity.dx : step.velocity.dy)
-        if fingerVelocity != 0 {
+        let settlesInTheSession = try session.releaseScroll(
+          componentID: activeDrag.componentID,
+          sample: NativeSwiftPointerSample(
+            x: Float(step.point.x), y: Float(step.point.y), velocityX: Float(step.velocity.dx),
+            velocityY: Float(step.velocity.dy)),
+          // The layout as it stands at the release: a resize during the drag moved the notches.
+          measurement: view.scrollMeasurement(ofComponent: activeDrag.componentID),
+          timeSeconds: step.at, wallClock: wallClock)
+        if !settlesInTheSession, fingerVelocity != 0 {
           scroll = .flinging(
             NativeMacScrollFling(
               positionID: activeDrag.positionID, startOffset: activeDrag.currentOffset,
@@ -436,15 +451,10 @@ public final class NativeAppKitWindowController: NSObject, NSWindowDelegate {
     session.setRequestedTheme(theme)
     // Density stays at the player's own 1.0 (points are dp); only the text multiplier moves.
     session.setHostDensity(1, fontScale: fontScale)
-    for (name, value) in namedValues {
-      switch value {
-      case .text(let text): _ = session.setString(text, for: name)
-      case .float(let number): _ = session.setFloat(number, for: name)
-      case .integer(let number): _ = session.setInteger(number, for: name)
-      case .color(let argb): _ = session.setColor(argb, for: name)
-      case .long(let number): _ = session.setLong(number, for: name)
-      case .floatArray(let numbers): _ = session.setFloatArray(numbers, for: name)
-      }
+    // A Dictionary's order changes per process; when two names reach one variable (`count` and
+    // `USER:count`), name order keeps the winner fixed. O(n log n) in host values, per capture.
+    for (name, namedValue) in namedValues.sorted(by: { $0.key < $1.key }) {  // lint-ok: cost
+      _ = session.setNamedValue(namedValue.coreValue, for: name)
     }
     let snapshot = try session.snapshot(timeSeconds: timeSeconds, wallClock: wallClock)
     let report = try NativeMacPolicy.evaluate(snapshot, compatibility: .compatible)
@@ -571,7 +581,7 @@ public final class NativeAppKitWindowController: NSObject, NSWindowDelegate {
       }
       // A replayed gesture's events reach the host-action record the live view's would.
       inputHandled = try replay.consume(
-        step, session: session, view: player,
+        step, session: session, view: player, wallClock: wallClock,
         onEvent: { hostActionSummaries.append(nativeEventSummary($0)) })
       // A later input must hit-test the state left by the one before it. This matters when a click
       // switches a StateLayout before the next gesture, and also keeps the scroll tree current while
@@ -597,6 +607,10 @@ public final class NativeAppKitWindowController: NSObject, NSWindowDelegate {
     guard let png = bitmap.representation(using: .png, properties: [:]) else {
       throw NativeSwiftCoreError.malformed(offset: 0, reason: "Could not encode AppKit capture")
     }
+    // Before the records' snapshot below, which may resolve the instant again.
+    let reported =
+      values.isEmpty
+      ? nil : try reportedValues(session: session, timeSeconds: timeSeconds, request: values)
     var records = operationRecords(
       try session.snapshot(timeSeconds: timeSeconds, wallClock: wallClock),
       operationCount: session.linkedOperationCount, operationNames: try operationNames(in: data))
@@ -616,10 +630,7 @@ public final class NativeAppKitWindowController: NSObject, NSWindowDelegate {
     }
     return NativeMacRenderedFrame(
       png: png, tree: player.layoutTree(),
-      values: values.isEmpty
-        ? nil
-        : try reportedValues(
-           session: session, timeSeconds: timeSeconds, wallClock: wallClock, request: values),
+      values: reported,
       records: records,
       inputHandled: inputHandled)
   }
@@ -1060,16 +1071,16 @@ public final class NativeAppKitWindowController: NSObject, NSWindowDelegate {
     ]
   }
 
-  /// The values a probe asked for, each resolved at the frame's own instant.
+  /// The values a probe asked for, as the frame's own resolution left them: resolving again would
+  /// move a value that reads its own previous one past the frame the PNG shows.
   ///
   /// A named target addresses a variable the document declared; a numeric one addresses a slot
   /// directly. A slot the document left empty reports null rather than being omitted — that is an
   /// observation, and the runner distinguishes it from a probe this player cannot answer.
   private static func reportedValues(
-    session: NativeSwiftDocumentSession, timeSeconds: TimeInterval, wallClock: NativeSwiftWallClock,
-    request: NativeMacValueRequest
+    session: NativeSwiftDocumentSession, timeSeconds: TimeInterval, request: NativeMacValueRequest
   ) throws -> [String: Any] {
-    let resolved = try session.probeValues(timeSeconds: timeSeconds, wallClock: wallClock)
+    let resolved = session.currentValues()
     func report(_ targets: [String], _ read: (Int) throws -> Any?) throws -> [String: Any] {
       var result: [String: Any] = [:]
       for target in targets {
@@ -1805,6 +1816,11 @@ private final class NativeMacDocumentView: NSView {
     for event in effects { deliver(event) }
   }
 
+  /// What the last layout measured of the scroll with `componentID`, or nil.
+  func scrollMeasurement(ofComponent componentID: Int) -> NativeSwiftScrollMeasurement? {
+    component.component(withID: componentID)?.scrollMeasurement
+  }
+
   /// The component a point lands on, for the conformance lane's input steps.
   ///
   /// Walks outwards from the deepest view under the point: the first component that *accepts* this
@@ -2007,11 +2023,14 @@ private final class NativeMacDocumentView: NSView {
   override func layout() {
     super.layout()
     component.frame = bounds
+    // A scroll's extents exist only once its children are arranged in this pass.
+    if !snapshot.measuredScrolls.isEmpty { component.layoutSubtreeIfNeeded() }
     refineBoundGeometry()
   }
 
-  /// Re-resolves bindings that reference a component's measured size after AppKit has assigned
-  /// real frames. This mirrors the UIKit host's two-pass layout without retaining a second session.
+  /// Re-resolves bindings that reference a component's measured size, and loads measured scroll
+  /// extents, after AppKit has assigned real frames: the UIKit host's two-pass layout, without a
+  /// second session.
   private func refineBoundGeometry() {
     guard !isRefiningBoundGeometry, !snapshot.boundComponents.isEmpty else { return }
     var measured: [Int: NativeSwiftMeasuredSize] = [:]
@@ -2454,7 +2473,7 @@ private final class NativeMacSemanticElement: NSAccessibilityElement {
 /// only hands itself to the engine from its own main-actor methods, which the `@preconcurrency`
 /// conformance checks at run time — as the UIKit renderer's component view does.
 @MainActor
-private final class NativeMacInputView: NSStackView, NSTextFieldDelegate, NSTextViewDelegate {
+final class NativeMacInputView: NSStackView, NSTextFieldDelegate, NSTextViewDelegate {
   private let componentID: Int
   private var snapshot: NativeSwiftCustomSnapshot
   private let caption = NSTextField(labelWithString: "")
@@ -2548,14 +2567,20 @@ private final class NativeMacInputView: NSStackView, NSTextFieldDelegate, NSText
     let submitLabel = text(NativeSwiftInput.submitLabel)
     send.title = submitLabel.isEmpty ? "Send" : submitLabel
     send.isHidden = !writable || text(NativeSwiftInput.submit).isEmpty
-    if field.stringValue != value && field.currentEditor() == nil { field.stringValue = value }
-    if multiline.string != value && !multiline.hasMarkedText() { multiline.string = value }
+    if !NativeRedrawEquality.same(field.stringValue, value) && field.currentEditor() == nil {
+      field.stringValue = value
+    }
+    if !NativeRedrawEquality.same(multiline.string, value) && !multiline.hasMarkedText() {
+      multiline.string = value
+    }
     let options = text(NativeSwiftInput.options).split(separator: "\n").map(String.init)
     if choice.itemTitles != options { choice.removeAllItems(); choice.addItems(withTitles: options) }
     choice.selectItem(withTitle: value)
-    if writable && text(NativeSwiftInput.value) != value {
+    if writable && !NativeRedrawEquality.same(text(NativeSwiftInput.value), value) {
       DispatchQueue.main.async { [weak self] in
-        guard let self, self.writable, self.text(NativeSwiftInput.value) != value else { return }
+        guard let self, self.writable,
+          !NativeRedrawEquality.same(self.text(NativeSwiftInput.value), value)
+        else { return }
         _ = self.owner?.returnInput(value, componentID: self.componentID)
       }
     }
@@ -2987,7 +3012,8 @@ private final class NativeMacComponentView: NSView, NSGestureRecognizerDelegate,
     let measurable = bounds.size == .zero ? inherited : bounds.size
     if wanted.contains(node.componentID), let measurable {
       result[node.componentID] = NativeSwiftMeasuredSize(
-        width: Float(measurable.width), height: Float(measurable.height))
+        width: Float(measurable.width), height: Float(measurable.height),
+        scroll: scrollMeasurement)
     }
     for child in componentChildren {
       child.collectMeasuredSizes(of: wanted, into: &result, inherited: measurable)
@@ -3217,20 +3243,12 @@ private final class NativeMacComponentView: NSView, NSGestureRecognizerDelegate,
     guard let positionID = node.scrollPositionID, let direction = node.scrollDirection else {
       return nil
     }
-    // The modifier's maximum is an output slot the reference player fills from measurement; a fresh
-    // document therefore resolves it to zero. Derive the same travel from the laid-out content so a
-    // first drag can move, while still respecting a non-zero maximum the document already holds.
-    let contentEnd = flattenedLayoutItems.reduce(CGFloat.zero) { result, child in
-      let frame = child.convert(child.bounds, to: self)
-      return max(result, direction == .horizontal ? frame.maxX : frame.maxY)
-    }
-    // `contentEnd` and the trailing edge are in this component's coordinates. Subtracting only the
-    // content size would count leading padding as overflow and let exactly-fitting content scroll.
-    let viewportEnd = direction == .horizontal ? contentRect.maxX : contentRect.maxY
-    let measuredMaximum = Float(max(contentEnd - viewportEnd, 0))
+    // This layout's own measurement lets a drag move before the maximum is published, or when
+    // nothing reads it; a larger value the document holds still wins.
     return NativeMacScrollTarget(
-      positionID: positionID, direction: direction, offset: node.scrollOffset,
-      maximum: max(node.scrollMaximum, measuredMaximum))
+      componentID: node.componentID, positionID: positionID, direction: direction,
+      offset: node.scrollOffset,
+      maximum: max(node.scrollMaximum, scrollMeasurement?.maximumOffset ?? 0))
   }
 
   override func layout() {
@@ -3373,6 +3391,7 @@ private final class NativeMacComponentView: NSView, NSGestureRecognizerDelegate,
 
   /// Writes an arrangement the engine produced for this container onto its children.
   private func apply(_ arrangement: NativeLayoutArrangement<NativeMacComponentView>) {
+    scrollMeasurement = arrangement.scrollMeasurement
     for change in arrangement.visibilityChanges {
       change.item.isHidden = change.isHidden
       if change.resetsAlpha, change.item.alphaValue != 1 { change.item.alphaValue = 1 }
@@ -3399,6 +3418,8 @@ private final class NativeMacComponentView: NSView, NSGestureRecognizerDelegate,
   private var isStructural: Bool {
     NativeLayoutEngine.isStructural(layoutNode)
   }
+  /// What the last layout measured of this scroll; nil for a component that does not scroll.
+  private(set) var scrollMeasurement: NativeSwiftScrollMeasurement?
   private var flattenedLayoutItems: [NativeMacComponentView] {
     NativeLayoutEngine.flattenedLayoutItems(of: self)
   }
@@ -3439,7 +3460,9 @@ private final class NativeMacComponentView: NSView, NSGestureRecognizerDelegate,
     _ label: NSTextField, text: NativeSwiftTextSnapshot, fontNames: [Int: String],
     conformanceFontName: String?
   ) {
-    if label.stringValue != text.value { label.stringValue = text.value }
+    if !NativeRedrawEquality.same(label.stringValue, text.value) {
+      label.stringValue = text.value
+    }
     // A dp-typed size (`sizeIsDensityTyped`) needs no scaling here: AppKit points are this
     // player's dp, so dp-typed values resolve at density 1, as its padding does.
     let size = max(CGFloat(text.size), 1)
@@ -3575,8 +3598,8 @@ private struct MacAutosizedText {
   let size: CGSize
 }
 
-private final class NativeMacCanvasView: NSView {
-  private(set) var commands: [NativeMacDrawCommand]
+final class NativeMacCanvasView: NSView {
+  private(set) var commands: [NativeSwiftDrawCommandSnapshot]
   let images: [Int: NSImage]
   /// The face every label uses under the conformance lane (Ahem), so canvas text measures the same.
   ///
@@ -3587,9 +3610,11 @@ private final class NativeMacCanvasView: NSView {
   /// The bitmaps `DrawToBitmap` commands draw into: the document view's pool, shared by every
   /// canvas in its tree and kept between draws.
   private let offscreenTargets: NativeOffscreenTargets
+  /// The circle strings this canvas typeset, reused while they are unchanged.
+  let typesetCircleStrings = NativeTextOnCircle.TypesetStringCache()
   override var isFlipped: Bool { true }
   init(
-    commands: [NativeMacDrawCommand], images: [Int: NSImage], conformanceFontName: String?,
+    commands: [NativeSwiftDrawCommandSnapshot], images: [Int: NSImage], conformanceFontName: String?,
     offscreenTargets: NativeOffscreenTargets
   ) {
     self.commands = commands
@@ -3604,7 +3629,7 @@ private final class NativeMacCanvasView: NSView {
   /// are unchanged (including NaN sentinels such as `DrawTextAnchored`'s unset `panY`), unless the
   /// canvas writes or reads a shared offscreen target whose pixels another component may have
   /// updated.
-  func update(commands: [NativeMacDrawCommand]) {
+  func update(commands: [NativeSwiftDrawCommandSnapshot]) {
     let usesOffscreenTarget =
       offscreenTargets.hasAnyTarget
       && commands.contains { command in
@@ -3621,6 +3646,7 @@ private final class NativeMacCanvasView: NSView {
 
   override func draw(_ dirtyRect: NSRect) {
     guard let context = NSGraphicsContext.current?.cgContext else { return }
+    typesetCircleStrings.beginPass()
     // A `DrawToBitmap` sends the commands after it to an offscreen bitmap until the next one;
     // drawing returns to this canvas at the end of the node's commands, as the CMP player's
     // draw-target scope does. The target becomes AppKit's current context, flipped as this view
@@ -3732,6 +3758,7 @@ private final class NativeMacCanvasView: NSView {
       if command.kind == NativeSwiftDrawKind.sector { path.closeSubpath() }
       paint(path, command, context)
     case NativeSwiftDrawKind.text: drawText(command, context)
+    case NativeSwiftDrawKind.textOnCircle: drawTextOnCircle(command, context)
     case NativeSwiftDrawKind.path, NativeSwiftDrawKind.tweenPath:
       paint(path(command.path), command, context)
     case NativeSwiftDrawKind.bitmap: drawImage(command, context)
@@ -3916,26 +3943,7 @@ private final class NativeMacCanvasView: NSView {
   }
 
   private func drawText(_ command: NativeMacDrawCommand, _ context: CGContext) {
-    guard let text = command.text else { return }
-    let size = max(CGFloat(command.textSize), 1)
-    let font =
-      conformanceFontName.flatMap { NSFont(name: $0, size: size) }
-      ?? NSFont.systemFont(ofSize: size)
-    let paragraph = NSMutableParagraphStyle()
-    if command.textFlags & NativeSwiftDrawTextAnchoredFlag.textRTL != 0 {
-      paragraph.baseWritingDirection = .rightToLeft
-    }
-    let string = NSAttributedString(
-      string: text,
-      attributes: [
-        .font: font,
-        // The colour keeps its own alpha; the paint alpha is already the context's alpha (`draw`
-        // sets it), so replacing the colour's alpha with it both dropped the colour's alpha and
-        // applied the paint alpha twice.
-        .foregroundColor: NativeMacComponentView.color(command.color),
-        .paragraphStyle: paragraph,
-      ])
-    let line = CTLineCreateWithAttributedString(string)
+    guard let line = textLine(command) else { return }
     var ascent: CGFloat = 0
     var descent: CGFloat = 0
     var leading: CGFloat = 0
@@ -3957,6 +3965,46 @@ private final class NativeMacCanvasView: NSView {
     context.textPosition = CGPoint(x: x, y: baseline)
     CTLineDraw(line, context)
     context.restoreGState()
+  }
+
+  /// Draws a `DrawTextOnCircle`: the string typeset as `drawText` does, laid on its circle.
+  private func drawTextOnCircle(_ command: NativeMacDrawCommand, _ context: CGContext) {
+    guard let circle = NativeSwiftTextOnCircle(drawing: command),
+      let string = textString(command, outlinesStroke: true)
+    else { return }
+    NativeTextOnCircle.draw(typesetCircleStrings.typeset(string), along: circle, in: context)
+  }
+
+  /// The command's string typeset in its font and colour; nil when it has no text.
+  private func textLine(_ command: NativeMacDrawCommand) -> CTLine? {
+    textString(command).map(CTLineCreateWithAttributedString)
+  }
+
+  /// The command's string in its font and colour, outlined for a stroke paint when
+  /// `outlinesStroke`; nil when it has no text.
+  private func textString(_ command: NativeMacDrawCommand, outlinesStroke: Bool = false)
+    -> NSAttributedString?
+  {
+    guard let text = command.text, !text.isEmpty else { return nil }
+    let size = max(CGFloat(command.textSize), 1)
+    let font =
+      conformanceFontName.flatMap { NSFont(name: $0, size: size) }
+      ?? NSFont.systemFont(ofSize: size)
+    let paragraph = NSMutableParagraphStyle()
+    if command.textFlags & NativeSwiftDrawTextAnchoredFlag.textRTL != 0 {
+      paragraph.baseWritingDirection = .rightToLeft
+    }
+    // Keeps the colour's alpha: `draw` already put the paint alpha on the context.
+    let color = NativeMacComponentView.color(command.color)
+    var attributes: [NSAttributedString.Key: Any] = [
+      .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
+    ]
+    if outlinesStroke && command.isStroke {
+      attributes[.strokeColor] = color
+      attributes[.strokeWidth] = NativeTextOnCircle.outlineStrokeWidth(
+        strokeWidth: CGFloat(command.strokeWidth), pointSize: size)
+    }
+    return NSAttributedString(string: text, attributes: attributes)
   }
 }
 
