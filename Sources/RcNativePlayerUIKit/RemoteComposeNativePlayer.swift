@@ -65,7 +65,7 @@
       contentSizing: RemoteComposeNativePlayerContentSizing = .fitDocument,
       fontCompatibility: RemoteComposeAppleFontCompatibility = .standard,
       resourceLimits: RemoteComposeNativeResourceLimits = .default,
-      executionLimits: RemoteComposeNativeExecutionLimits = .default,
+      executionLimits: RemoteComposeNativeExecutionLimits = .init(),
       customComponents: RemoteComposeNativeCustomComponentRegistry? = nil,
       resourceResolver: (any RemoteComposeNativeResourceResolving)? =
         RemoteComposeNativeURLSessionResourceResolver.shared,
@@ -94,7 +94,7 @@
       contentSizing: RemoteComposeNativePlayerContentSizing = .fitDocument,
       fontCompatibility: RemoteComposeAppleFontCompatibility = .standard,
       resourceLimits: RemoteComposeNativeResourceLimits = .default,
-      executionLimits: RemoteComposeNativeExecutionLimits = .default,
+      executionLimits: RemoteComposeNativeExecutionLimits = .init(),
       customComponents: RemoteComposeNativeCustomComponentRegistry? = nil,
       resourceResolver: (any RemoteComposeNativeResourceResolving)? =
         RemoteComposeNativeURLSessionResourceResolver.shared,
@@ -522,7 +522,7 @@
       contentSizing: RemoteComposeNativePlayerContentSizing = .fitDocument,
       fontCompatibility: RemoteComposeAppleFontCompatibility = .standard,
       resourceLimits: RemoteComposeNativeResourceLimits = .default,
-      executionLimits: RemoteComposeNativeExecutionLimits = .default,
+      executionLimits: RemoteComposeNativeExecutionLimits = .init(),
       customComponents: RemoteComposeNativeCustomComponentRegistry? = nil,
       resourceResolver: (any RemoteComposeNativeResourceResolving)? =
         RemoteComposeNativeURLSessionResourceResolver.shared,
@@ -551,7 +551,7 @@
       contentSizing: RemoteComposeNativePlayerContentSizing = .fitDocument,
       fontCompatibility: RemoteComposeAppleFontCompatibility = .standard,
       resourceLimits: RemoteComposeNativeResourceLimits = .default,
-      executionLimits: RemoteComposeNativeExecutionLimits = .default,
+      executionLimits: RemoteComposeNativeExecutionLimits = .init(),
       customComponents: RemoteComposeNativeCustomComponentRegistry? = nil,
       resourceResolver: (any RemoteComposeNativeResourceResolving)? =
         RemoteComposeNativeURLSessionResourceResolver.shared,
@@ -832,9 +832,7 @@
       carriedNamedValues = Task {
         await pump?.value
         let failedWrites = failed ? presentation.failedWrites : [:]
-        let written = await presentation.engine.writtenNamedValues().map {
-          NativeStartingValue(name: $0.name, namedValue: $0.value)
-        }
+        let written = await presentation.engine.carriedNamedValues()
         // A write of a left-out name replaces it, even one that failed; then neither a written nor
         // a left-out value that failed the session is handed on.
         return NativeCarriedValues(
@@ -870,7 +868,6 @@
       stopFrameDriver()
       state = .idle
       do {
-        try NativeFrameBudget.validate(executionLimits)
         guard data.count <= executionLimits.maximumDocumentBytes else {
           throw RemoteComposeNativeLimitError.documentTooLarge(
             actual: data.count, maximum: executionLimits.maximumDocumentBytes)
@@ -957,7 +954,7 @@
             let (engine, frame) = try await NativePlayerEngine.open(
               prepared: prepared, hostDensity: hostDensity, hostFontScale: hostFontScale,
               wallClock: wallClock, visibilityAnimations: visibilityAnimations,
-              namedValues: namedValues.map { (name: $0.name, value: $0.namedValue) })
+              startingValues: namedValues)
             try Task.checkCancellation()
             onFirstFrameModelBuilt?()
             let model = try NativeDocument(
@@ -975,8 +972,7 @@
               RemoteComposeNativeCompatibilityDecision.shouldRender(
                 policy: compatibilityPolicy, diagnostics: opened.diagnostics)
             else { throw RemoteComposeNativePlayerError.incompatible(opened.diagnostics) }
-            try Self.validateExecution(
-              opened.model, events: opened.frame.effects, limits: executionLimits)
+            try Self.validateExecution(opened.model, events: opened.frame.effects)
           }
           /// Why `opened` will not be presented, or nil when it will.
           func renderingError(_ opened: NativeOpenedFirstFrame) -> (any Error)? {
@@ -1252,8 +1248,8 @@
     }
 
     /// Replaces the list a float-array named variable holds, and answers as ``setFloat(_:for:)``
-    /// does. Every value must be finite, and there may be no more of them than a float list holds
-    /// (AndroidX `DataListFloat.MAX_FLOAT_ARRAY`, 2000).
+    /// does. There may be no more values than a float list holds (AndroidX
+    /// `DataListFloat.MAX_FLOAT_ARRAY`, 2000); NaN and infinities are valid elements.
     @discardableResult
     public func setFloatArray(_ values: [Float], for name: String) async -> Bool {
       await submit(.setNamed(name, value: .floatArray(values)))
@@ -1405,7 +1401,7 @@
           frame: frame, timeSeconds: request.time, limits: executionLimits,
           androidCompatibility: androidCompatibility)
         try validate(model)
-        try validateExecution(model, events: frame.effects)
+        try Self.validateExecution(model, events: frame.effects)
         guard generation == self.generation else { return }
         var installError: (any Error)?
         do {
@@ -1451,12 +1447,17 @@
         // Evaluated first: an optional-chained call skips its argument when a gesture has no reply.
         let outcome = presentInput(
           update, of: pending.input, on: presentation, generation: generation)
-        recordOutcome(outcome, of: pending, on: presentation)
+        let restoredFloat =
+          outcome == .failed
+          ? await presentation.engine.restoreNamedFloat(after: update) : false
+        recordOutcome(outcome, of: pending, on: presentation, restoredFloat: restoredFloat)
         pending.reply?(outcome == .accepted ? .accepted : .refused)
       case .failure(let error):
         if !(error is CancellationError) {
           show(error: error, retaining: presentation)
-          recordOutcome(.failed, of: pending, on: presentation)
+          recordOutcome(
+            .failed, of: pending, on: presentation,
+            restoredFloat: Self.isNamedFloatWrite(pending.input, on: presentation))
         }
         pending.reply?(.refused)
       }
@@ -1479,7 +1480,7 @@
     /// - a write that failed it, whose value the next session is not handed (`failedWrites`).
     private func recordOutcome(
       _ outcome: NativeInputOutcome, of pending: NativePendingInput,
-      on presentation: NativePlayerPresentation
+      on presentation: NativePlayerPresentation, restoredFloat: Bool = false
     ) {
       let name: String
       let value: NativeSwiftNamedValue?
@@ -1506,6 +1507,7 @@
             writtenValue: value, writeNumber: writeNumber)
         }
       case .failed:
+        if restoredFloat { break }
         if let value {
           presentation.failedWrites[declared] = value
         } else {
@@ -1544,7 +1546,7 @@
         let model = try NativeDocument(
           frame: frame, timeSeconds: update.timeSeconds, limits: executionLimits,
           androidCompatibility: androidCompatibility)
-        try validateExecution(model, events: update.events)
+        try Self.validateExecution(model, events: update.events)
         try validate(model)
         guard generation == self.generation else { return outcome }
         // Checked again: `validate` calls the host's diagnostics handler, which may queue input.
@@ -1558,6 +1560,19 @@
         show(error: error, retaining: presentation)
         return .failed
       }
+    }
+
+    private static func isNamedFloatWrite(
+      _ input: NativePlayerEngine.Input, on presentation: NativePlayerPresentation
+    ) -> Bool {
+      let name: String
+      switch input {
+      case .setNamed(let writtenName, _), .clearNamed(let writtenName):
+        name = writtenName
+      default:
+        return false
+      }
+      return presentation.engine.declarations.accepts(.float(0), for: name)
     }
 
     private static func isNamedWrite(_ input: NativePlayerEngine.Input) -> Bool {
@@ -1591,20 +1606,12 @@
       }
     }
 
-    private func validateExecution(
+    /// Account for effects using the same limits and budget as the frame.
+    private nonisolated static func validateExecution(
       _ model: NativeDocument, events: [RemoteComposeNativePlayerEvent]
     ) throws {
-      try Self.validateExecution(model, events: events, limits: executionLimits)
-    }
-
-    /// Whether a frame's work and the events it raises fit `limits`, as the player checks every
-    /// frame before installing it.
-    private nonisolated static func validateExecution(
-      _ model: NativeDocument, events: [RemoteComposeNativePlayerEvent],
-      limits: RemoteComposeNativeExecutionLimits
-    ) throws {
       var budget = model.executionBudget
-      try validateEvents(events, budget: &budget, limits: limits)
+      try validateEvents(events, budget: &budget, limits: model.limits)
     }
 
     private func validateEvents(
