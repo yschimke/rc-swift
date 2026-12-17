@@ -63,6 +63,7 @@ public enum NativeSwiftWireOpcode {
   public static let drawOval = 56
   public static let modifierPadding = 58
   public static let modifierClick = 59
+  public static let layoutTextInput = 60
   public static let theme = 63
   public static let clickArea = 64
   public static let rootContentBehavior = 65
@@ -231,9 +232,10 @@ enum NativeSwiftSkipCondition {
   static let profileIncludes = 5
   static let profileExcludes = 6
 
-  /// The library API level a `SKIP` condition is compared against: AndroidX's current player
-  /// baseline, `Skip.ts`'s default `sLibraryApiLevel`.
-  static let libraryAPILevel = 7
+  /// The library API level a `SKIP` condition is compared against: AndroidX's
+  /// `CoreDocument.DOCUMENT_API_LEVEL`, which `SystemInfo` hands `Skip` by default. The CMP and
+  /// GPUI decoders compare against the same level.
+  static let libraryAPILevel = 8
   /// The profile bits a `SKIP` condition is compared against: `Skip.ts`'s default `sProfile`.
   static let profile = 0
 }
@@ -262,6 +264,25 @@ let nativeSwiftDrawTextRunEndOfText = -1
 
 /// `RcDimensionType`: the width/height modifier types, as AndroidX writes them. Shared by the core
 /// and both native renderers so none of them infers the wire meaning from a literal.
+/// `AlignByModifierOperation`'s reserved line ids: a line NaN-encoding one of these names a text
+/// baseline rather than a position.
+public enum NativeSwiftAlignByLine {
+  public static let firstBaseline = 1
+  public static let lastBaseline = 2
+}
+
+/// AndroidX `LayoutManager`'s measure versions, the values of the header's
+/// `FEATURE_MEASURE_VERSION` (17). `CoreDocument` defaults to `DEFAULT_MEASURE_TYPE`, the
+/// compositional measure, when a document does not declare one.
+public enum NativeSwiftMeasureVersion {
+  public static let legacy = 0
+  public static let baseModern = 1
+  public static let insetWrap = 2
+  public static let inlineExpression = 3
+  public static let enforceConstraints = 4
+  public static let compositional = 5
+}
+
 public enum NativeSwiftDimensionType {
   public static let exact = 0
   public static let fill = 1
@@ -646,10 +667,10 @@ enum NativeSwiftHeaderValueType {
 }
 
 /// `RcHeader`'s density behaviours.
-enum NativeSwiftDensityBehavior {
-  static let legacy = 0
-  static let pixels = 1
-  static let dp = 2
+public enum NativeSwiftDensityBehavior {
+  public static let legacy = 0
+  public static let pixels = 1
+  public static let dp = 2
 }
 
 /// `RcCustomProperty`'s data types.
@@ -1130,6 +1151,15 @@ enum NativeSwiftNamedVariableType {
   static let int = 4
   static let long = 5
   static let floatArray = 6
+}
+
+/// `DimensionConstraintsModifierOperation`'s types: every value AndroidX defines. The required ones
+/// clamp whatever the chain decided; the others narrow the incoming constraint like `widthIn`.
+enum NativeSwiftDimensionConstraintType {
+  static let horizontal = 0
+  static let vertical = 1
+  static let requiredHorizontal = 2
+  static let requiredVertical = 3
 }
 
 /// `RcComponentValue`'s types.

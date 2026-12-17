@@ -29,6 +29,28 @@ func pathCommandWord(_ command: Int) -> UInt32 {
   NativeSwiftFloatExpression.referenceWord(UInt32(command))
 }
 
+/// The command a path word names, as AndroidX's `FloatsToPath.genPath` reads it: `Utils.idFromNan`,
+/// the word's low 22 bits, whether or not the word is a NaN. A word that is not a command token
+/// still names some id this way, just not one of `NativeSwiftPathCommand`'s.
+func pathCommand(ofWord word: UInt32) -> Int {
+  Int(word & pathCommandIDMask)
+}
+
+/// `Utils.idFromNan`'s mask: the id bits of a NaN-boxed word.
+private let pathCommandIDMask: UInt32 = 0x003f_ffff
+
+/// Whether AndroidX's `PathData.updateVariables` resolves a path word as a variable
+/// (`Utils.isVariable`): a NaN whose id is neither 0 nor one of the 10...40 it reserves for path
+/// markers. Every other word, a command token included, stays as written.
+func isPathVariableWord(_ word: UInt32) -> Bool {
+  guard Float(bitPattern: word).isNaN else { return false }
+  let id = pathCommand(ofWord: word)
+  return id != 0 && !(pathMarkerIDs ~= id)
+}
+
+/// The NaN ids `Utils.isVariable` never treats as variables: AndroidX keeps them for path markers.
+private let pathMarkerIDs = 10...40
+
 /// The themes a host can request and a `THEME` operation can scope to: every value AndroidX defines.
 public enum NativeSwiftTheme {
   /// Follow the platform's own light or dark setting.
@@ -534,6 +556,116 @@ public struct NativeSwiftNodeSnapshot: Sendable {
   /// `visibility` is the visibility the component lays out with — its old one while an exit holds
   /// its space — and the host draws the component as the transition says rather than as usual.
   public let visibilityTransition: NativeSwiftVisibilityTransitionSnapshot?
+  /// The size-affecting modifiers in declaration order, resolved with the frame's values: what
+  /// measure version 5 evaluates as a chain. The collapsed fields above are what earlier versions
+  /// read.
+  public internal(set) var layoutModifiers: [NativeSwiftLayoutModifier] = []
+  /// The document's measure version (`NativeSwiftMeasureVersion`).
+  public internal(set) var measureVersion: Int = NativeSwiftMeasureVersion.compositional
+  /// The visibility the reference reports for this component, in the protocol's values: the
+  /// reference's `Component.mVisibility`, which its `isVisible`, `isInvisible` and the conformance
+  /// `tree` probe read. It is `visibility` except while a visibility transition plays: an exit
+  /// between VISIBLE and INVISIBLE, of any animation, keeps reporting VISIBLE until it is over
+  /// (`NativeSwiftVisibilityTimeline.presentedVisibility`). Layout and drawing follow `visibility`.
+  public internal(set) var presentedVisibility: Int = NativeSwiftVisibility.visible
+  /// Where an align-by modifier lines this component up in a row or column under measure version
+  /// 5 (`getAlignValue`): the line for a text, 0 for anything else. Nil without the modifier, and
+  /// for a text aligned by a baseline, which this core does not measure.
+  public internal(set) var alignBy: Float?
+  /// Where each of the component's press handlers answers, in wire order. Empty for a component
+  /// with none.
+  public internal(set) var pressRegions: [NativeSwiftPressRegion] = []
+}
+
+/// Where one press handler (a click, multi-click or touch modifier) answers, as Compose UI's
+/// `clickable` and `pointerInput` do: within the box the modifier chain has at the handler's own
+/// position. A padding written before the handler is outside it; one written after it is inside
+/// it. An offset written before it moves it and one written after it does not. A clip written
+/// before it cuts it to the box the chain had at the clip. A size written before it sizes it, and
+/// one coerced by its parent's constraints centres it, as a required size larger than its parent
+/// allows overhangs the layout box on both sides (`NativeSwiftChainFrames`). remote-core instead
+/// tests the whole layout box; the project follows Compose here (`RC_CONFORMANCE_PUSHBACK.md` §27).
+///
+/// Every length is in document units, relative to the component's layout box before any offset.
+public struct NativeSwiftPressRegion: Sendable, Equatable {
+  /// The chain's box at one position: the layout box inset by the padding before it, moved by the
+  /// offsets before it.
+  public struct Box: Sendable, Equatable {
+    public var left: Float = 0
+    public var top: Float = 0
+    public var right: Float = 0
+    public var bottom: Float = 0
+    public var offsetX: Float = 0
+    public var offsetY: Float = 0
+    /// How many of the component's `layoutModifiers` come before this position: the element of
+    /// `NativeSwiftChainFrames` it is. Nil when the chain the host lays out is not the one the wire
+    /// wrote (a state layout's), so only the insets above place it.
+    public var chainPosition: Int?
+
+    /// Whether (`x`, `y`), relative to the top left of a `width` by `height` layout box and in the
+    /// same units scaled by `scale`, is in this box. With `chain`, the frames the host's
+    /// measure version 5 layout found, the box is the chain's element at `chainPosition` rather
+    /// than the layout box inset by the paddings, so sizes and their centring place it too.
+    public func contains(
+      x: Float, y: Float, width: Float, height: Float, scale: Float,
+      chain: NativeSwiftChainFrames? = nil
+    ) -> Bool {
+      if let chain, let position = chainPosition, let frame = chain.frame(at: position) {
+        // A scroll before this position clips it to its viewport, as its content is drawn there.
+        return ([frame] + chain.viewports(at: position)).allSatisfy { frame in
+          let minX = frame.x + offsetX * scale
+          let minY = frame.y + offsetY * scale
+          return x >= minX && x < minX + frame.width && y >= minY && y < minY + frame.height
+        }
+      }
+      let minX = (left + offsetX) * scale
+      let minY = (top + offsetY) * scale
+      let maxX = width - (right - offsetX) * scale
+      let maxY = height - (bottom - offsetY) * scale
+      return x >= minX && x < maxX && y >= minY && y < maxY
+    }
+  }
+
+  public let gesture: NativeSwiftGestureKind
+  /// The box at the handler.
+  public let box: Box
+  /// The box at every clip written before the handler, in wire order. The handler answers only
+  /// where its box and all of these contain the point, as nested clips cut a canvas.
+  public let clips: [Box]
+
+  public init(gesture: NativeSwiftGestureKind, box: Box, clips: [Box] = []) {
+    self.gesture = gesture
+    self.box = box
+    self.clips = clips
+  }
+
+  public func contains(
+    x: Float, y: Float, width: Float, height: Float, scale: Float,
+    chain: NativeSwiftChainFrames? = nil
+  ) -> Bool {
+    box.contains(x: x, y: y, width: width, height: height, scale: scale, chain: chain)
+      && clips.allSatisfy {
+        $0.contains(x: x, y: y, width: width, height: height, scale: scale, chain: chain)
+      }
+  }
+}
+
+/// One modifier of a component's chain under measure version 5, in document units.
+public enum NativeSwiftLayoutModifier: Sendable, Equatable {
+  /// A width (`horizontal`) or height modifier; `value` is the size, the fill fraction or the
+  /// weight, as `type` (`NativeSwiftDimensionType`) says.
+  case dimension(horizontal: Bool, type: Int, value: Float)
+  /// `widthIn`/`heightIn` or a dimension constraint. A bound that is not applied is negative.
+  case constraint(horizontal: Bool, required: Bool, minimum: Float, maximum: Float)
+  case padding(left: Float, top: Float, right: Float, bottom: Float)
+  case scroll(NativeSwiftScrollDirection)
+}
+
+/// AndroidX class names in `componentKind`: set by the decoder, read by the box rule and census.
+public enum NativeSwiftComponentKind {
+  public static let root = "RootLayoutComponent"
+  public static let box = "BoxLayout"
+  public static let textInput = "TextInputLayout"
 }
 
 /// The 2D subset of MODIFIER_GRAPHICS_LAYER this player applies. Rotation about X and Y, Z
@@ -605,11 +737,34 @@ public struct NativeSwiftMeasuredSize: Sendable, Equatable {
   public let height: Float
   /// Set for a scroll: what its layout measured along its axis.
   public let scroll: NativeSwiftScrollMeasurement?
+  /// Where the parent's layout placed the component, in the parent's content box: AndroidX's
+  /// `mX`/`mY`, which `ComponentValue`'s `POS_X`/`POS_Y` publish. Nil when the host did not report
+  /// a position, which publishes 0, as an unplaced component reads in the reference.
+  public let position: NativeSwiftPoint?
+  /// The component's origin in the root's coordinates: `getLocationInWindow`, which `POS_ROOT_X`
+  /// and `POS_ROOT_Y` publish.
+  public let rootPosition: NativeSwiftPoint?
 
-  public init(width: Float, height: Float, scroll: NativeSwiftScrollMeasurement? = nil) {
+  public init(
+    width: Float, height: Float, scroll: NativeSwiftScrollMeasurement? = nil,
+    position: NativeSwiftPoint? = nil, rootPosition: NativeSwiftPoint? = nil
+  ) {
     self.width = width
     self.height = height
     self.scroll = scroll
+    self.position = position
+    self.rootPosition = rootPosition
+  }
+}
+
+/// A point in document units.
+public struct NativeSwiftPoint: Sendable, Equatable {
+  public let x: Float
+  public let y: Float
+
+  public init(x: Float, y: Float) {
+    self.x = x
+    self.y = y
   }
 }
 

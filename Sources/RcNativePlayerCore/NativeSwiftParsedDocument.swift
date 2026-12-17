@@ -75,6 +75,9 @@ struct ParsedDocument {
   let height: Int
   let density: Float
   let densityBehavior: Int
+  /// The header's `FEATURE_MEASURE_VERSION` (17); AndroidX's `COMPOSITIONAL_MEASURE` (5) when the
+  /// document does not declare one.
+  var measureVersion = NativeSwiftMeasureVersion.compositional
   let root: ParsedNode
   let nodes: [Int: ParsedNode]
   let texts: [Int: String]
@@ -688,8 +691,7 @@ extension ParsedNode {
       return true
     }
     if cornerRadiusWords.contains(where: matches) { return true }
-    if let offsetXWord, matches(offsetXWord) { return true }
-    if let offsetYWord, matches(offsetYWord) { return true }
+    if offsetWords.contains(where: { matches($0.x) || matches($0.y) }) { return true }
     if let zIndexWord, matches(zIndexWord) { return true }
     if let visibilityID, isTarget(visibilityID) { return true }
     if let stateIndexID, isTarget(stateIndexID) { return true }

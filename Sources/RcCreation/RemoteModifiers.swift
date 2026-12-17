@@ -206,6 +206,9 @@ enum RemoteModifierElement: Sendable {
   }
 
   case frame(width: Length?, height: Length?)
+  /// The least length the view takes on each axis, in points, even when offered less; `nil`
+  /// leaves that axis free.
+  case minimumSize(width: Double?, height: Double?)
   case padding(RemoteEdgeInsets)
   case background(RemoteColor, RemoteShape)
   case border(RemoteColor, width: Double, cornerRadius: Double)
@@ -257,6 +260,19 @@ public struct RemoteModifiedContent<Content: RemoteView>: RemoteView, RemotePrim
   }
 }
 
+extension RemoteModifiedContent: RemoteFlexWeightReporting {
+  /// An exact frame along the stack fixes the length, so the view shares none of the space, as
+  /// SwiftUI's `frame(width:height:)`; a spacer under it still writes its weight.
+  package func flexibleMembers(alongWidth: Bool) -> FlexibleMembers {
+    let members = RcCreation.flexibleMembers(content, alongWidth: alongWidth)
+    switch (modifier, alongWidth) {
+    case (.frame(width: .exact?, _), true), (.frame(_, height: .exact?), false):
+      return FlexibleMembers(weighted: members.weighted, sharing: 0)
+    default: return members
+    }
+  }
+}
+
 /// The box a rounded background draws on: its content is its only child.
 struct RoundedBackgroundBox<Content: RemoteView>: RemoteView, RemotePrimitive {
   typealias Body = Never
@@ -266,7 +282,7 @@ struct RoundedBackgroundBox<Content: RemoteView>: RemoteView, RemotePrimitive {
 
   package func write(to writer: RemoteWriter) throws(RemoteEncodingError) {
     try writer.writeLayout(
-      .boxLayout(writer.centeredBox()), kind: .zStack, content: content, drawBehind: drawBehind)
+      .boxLayout(writer.centeredBox()), kind: .wrapper, content: content, drawBehind: drawBehind)
   }
 }
 
@@ -275,7 +291,7 @@ struct RoundedBackgroundBox<Content: RemoteView>: RemoteView, RemotePrimitive {
 public struct RemoteFlexWeightedContent<Content: RemoteView>: RemoteStackContent, RemotePrimitive,
   RemoteFlexWeightReporting
 {
-  package var containsFlexWeight: Bool { true }
+  package func flexibleMembers(alongWidth: Bool) -> FlexibleMembers { .one }
 
   let content: Content
   let weight: Double
@@ -390,11 +406,16 @@ extension RemoteView {
   // MARK: State and input
 
   /// Shows, hides or removes the view.
+  ///
+  /// With other visibility modifiers on the view, it is gone while any removes it, else hidden
+  /// while any hides it.
   public func visibility(_ visibility: RemoteVisibility) -> RemoteModifiedContent<Self> {
     modifier(.visibility(visibility))
   }
 
   /// Shows, hides or removes the view as the host writes `variable`.
+  ///
+  /// Combines with the view's other visibility modifiers as `visibility(_:)` with a value does.
   public func visibility(_ variable: RemoteVariable<RemoteVisibility>) -> RemoteModifiedContent<
     Self
   > {
@@ -402,9 +423,13 @@ extension RemoteView {
   }
 
   /// Hides the view, keeping its space, as SwiftUI's `hidden()`.
+  ///
+  /// Combines with the view's other visibility modifiers as `visibility(_:)` with a value does.
   public func hidden() -> RemoteModifiedContent<Self> { visibility(.invisible) }
 
   /// Shows the view while `condition` holds and removes it, taking no space, while it does not.
+  ///
+  /// Combines with the view's other visibility modifiers as `visibility(_:)` with a value does.
   public func visible(if condition: RemoteBool) -> RemoteModifiedContent<Self> {
     modifier(.visibleIf(condition))
   }
