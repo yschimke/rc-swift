@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(RcNumerics)
+  import RcNumerics
+#endif
 
 // Resolving the component tree into a snapshot, and estimating component sizes.
 extension NativeSwiftDocumentSession {
@@ -13,7 +16,8 @@ extension NativeSwiftDocumentSession {
       && document.particleOperations.isEmpty
       && document.runActions.isEmpty
       && document.frameEffects.isEmpty
-      && !visibilityTracker.hasActiveTransition
+      && !visibilityTracker.hasDrawnTransition
+      && !visibilityTracker.endsReportedTransition(by: timeSeconds)
       && !floatAnimationRuntimes.contains {
         !overriddenFloats.contains($0.key) && $0.value.isAnimating(at: Float(timeSeconds))
       }
@@ -70,7 +74,8 @@ extension NativeSwiftDocumentSession {
       let takesSize = NativeSwiftTextSnapshot.paintTakesTextSize(resolvedSize)
       guard !takesSize || resolvedSize > 0 else {
         throw NativeSwiftCoreError.malformed(
-          offset: 0, reason: "\(NativeSwiftWireField.textSize) resolved to 0, which is not positive")
+          offset: 0, reason: "\(NativeSwiftWireField.textSize) resolved to 0, which is not positive"
+        )
       }
       let size = takesSize ? resolvedSize : NativeSwiftTextSnapshot.androidDefaultSize
       // A weight variable with no value yet keeps the normal weight.
@@ -109,7 +114,8 @@ extension NativeSwiftDocumentSession {
         fontSettings: fontSettings(source, values: values),
         sizeIsDensityTyped: takesSize
           && NativeSwiftTextSnapshot.isDensityTypedFontSize(
-            source.sizeWord, densityBehavior: document.densityBehavior))
+            source.sizeWord, densityBehavior: document.densityBehavior)
+      )
     } else {
       text = nil
     }
@@ -162,7 +168,7 @@ extension NativeSwiftDocumentSession {
     {
       presentedVisibility = timeline.presentedVisibility(
         state,
-        compositional: document.measureVersion >= NativeSwiftMeasureVersion.compositional)
+        compositional: measureVersion >= NativeSwiftMeasureVersion.compositional)
       if timeline.isCustom {
         visibility = state.layoutVisibility
         let functionID =
@@ -300,7 +306,7 @@ extension NativeSwiftDocumentSession {
             NativeSwiftGraphicsLayerAttribute.compositingStrategy
           ]
           .map { value in
-            value.isFinite ? nativeSwiftClampedInt(value) : NativeSwiftCompositingStrategy.auto
+            value.isFinite ? RcFloatConversion.clampedInt(value) : NativeSwiftCompositingStrategy.auto
           } ?? NativeSwiftCompositingStrategy.auto),
       offsetX: node.offsetWords.reduce(0) {
         $0 + NativeSwiftFloatExpression.resolve($1.x, values: values)
@@ -364,7 +370,7 @@ extension NativeSwiftDocumentSession {
       custom: custom,
       layoutComputes: node.layoutComputes.map { resolvedLayoutCompute($0, values: values) },
       visibilityTransition: visibilityTransition)
-    snapshot.measureVersion = document.measureVersion
+    snapshot.measureVersion = measureVersion
     snapshot.presentedVisibility = presentedVisibility ?? visibility
     snapshot.alignBy = node.alignByWord.flatMap { word -> Float? in
       guard node.kind == .text else { return 0 }

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(RcNumerics)
+  import RcNumerics
+#endif
 
 /// Retained document state with synchronous, internally serialized access across tasks.
 ///
@@ -51,6 +54,9 @@ public final class NativeSwiftDocumentSession: @unchecked Sendable {
   var floatArrayOverrides: [Int: [Float]] = [:]
   var hostDensity: Float = 1
   var hostFontScale: Float = 1
+  /// The measure version a document that declares none lays out with; see
+  /// `setDefaultMeasureVersion(_:)`.
+  var defaultMeasureVersion = NativeSwiftMeasureVersion.compositional
   var requestedTheme = NativeSwiftTheme.unspecified
   /// Current colour by id (`RcPlayerState.colors`).
   var colors: [Int: UInt32]
@@ -161,7 +167,7 @@ public final class NativeSwiftDocumentSession: @unchecked Sendable {
       switch constant {
       case .float(let id, let value):
         floats[id] = value
-        integers[id] = nativeSwiftIntegerView(value)
+        integers[id] = RcFloatConversion.integerView(value)
       case .integer(let id, let value):
         guard integers[id] != value else { continue }
         integers[id] = value
@@ -247,6 +253,7 @@ public final class NativeSwiftDocumentSession: @unchecked Sendable {
     lastMeasuredComponents = other.lastMeasuredComponents
     hostDensity = other.hostDensity
     hostFontScale = other.hostFontScale
+    defaultMeasureVersion = other.defaultMeasureVersion
     floatAnimationRuntimes = other.floatAnimationRuntimes.mapValues { $0.detachedCopy() }
     particleSystems = other.particleSystems.mapValues { $0.detachedCopy() }
     impulseInitialPass = other.impulseInitialPass
@@ -338,6 +345,35 @@ public final class NativeSwiftDocumentSession: @unchecked Sendable {
     invalidateResolution()
   }
 
+  /// The measure version a document that does not declare header key 17
+  /// (`FEATURE_MEASURE_VERSION`) lays out with: AndroidX's `COMPOSITIONAL_MEASURE` (5) unless the
+  /// host says otherwise. A document that declares a version always keeps it.
+  ///
+  /// A host that still plays such documents with the version 4 layout they were tuned against
+  /// passes `NativeSwiftMeasureVersion.enforceConstraints`. A value that names no measure version
+  /// (outside `legacy...compositional`) is ignored rather than stored. Takes effect at the next
+  /// snapshot; the version the snapshot carries is what the native renderers lay out with.
+  public func setDefaultMeasureVersion(_ version: Int) {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    guard NativeSwiftMeasureVersion.isKnown(version), version != defaultMeasureVersion else {
+      return
+    }
+    defaultMeasureVersion = version
+    staticSnapshotCache = nil
+  }
+
+  /// The measure version this session lays out with: the document's own, else the host's
+  /// default (`setDefaultMeasureVersion(_:)`).
+  public var effectiveMeasureVersion: Int {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return measureVersion
+  }
+
+  /// `effectiveMeasureVersion` for callers already holding `stateLock`.
+  var measureVersion: Int { document.declaredMeasureVersion ?? defaultMeasureVersion }
+
   /// Pins the instant the document was first painted, on the `timeSeconds` clock.
   ///
   /// A host that renders frames from a fresh session each time — the conformance batch — would
@@ -417,7 +453,10 @@ public final class NativeSwiftDocumentSession: @unchecked Sendable {
     let values = floats
     let resolvedColors = colors
     // Resolved ahead of the snapshot's other fields: resolving advances the visibility transitions,
-    // and whether one is still playing decides `needsContinuousFrames`.
+    // and whether a drawn one is still playing decides `needsContinuousFrames`. A transition that is
+    // only reported paints nothing as it plays, so it asks for no frames: what it reports changes
+    // once, when it ends, and the next snapshot at or after that time resolves again
+    // (`canReuseStaticSnapshot`).
     let root = try resolve(
       document.root, values: values, colors: resolvedColors, timeSeconds: timeSeconds)
     let snapshot = NativeSwiftDocumentSnapshot(
@@ -437,7 +476,7 @@ public final class NativeSwiftDocumentSession: @unchecked Sendable {
           metadata: texts[area.metadataID])
       },
       needsContinuousFrames: document.needsContinuousFrames || document.hasParticleLoop
-        || particleCompareFired || visibilityTracker.hasActiveTransition || scrollSettles.isSettling
+        || particleCompareFired || visibilityTracker.hasDrawnTransition || scrollSettles.isSettling
         || floatAnimationRuntimes.contains {
           !overriddenFloats.contains($0.key) && $0.value.isAnimating(at: Float(timeSeconds))
         },
@@ -577,7 +616,7 @@ extension NativeSwiftDocumentSession {
   private func loadLayoutFloats(_ valuesByVariable: [Int: Float]) -> Bool {
     for (variableID, value) in valuesByVariable {
       floats[variableID] = value
-      integers[variableID] = nativeSwiftIntegerView(value)
+      integers[variableID] = RcFloatConversion.integerView(value)
     }
     return !valuesByVariable.isEmpty
   }

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(RcNumerics)
+  import RcNumerics
+#endif
 
 let nativeSwiftMaximumStringBytes = 4_000
 
@@ -81,7 +84,7 @@ enum NativeSwiftDocumentDecoder {
     let height: Int
     var density: Float = 1
     var densityBehavior = NativeSwiftDensityBehavior.legacy
-    var measureVersion = NativeSwiftMeasureVersion.compositional
+    var measureVersion: Int?
     if encodedMajor < 0x10000 {
       major = encodedMajor
       width = try input.int(NativeSwiftWireField.width)
@@ -632,7 +635,7 @@ enum NativeSwiftDocumentDecoder {
             }
             if !imageSizeIDs.contains(id) {
               floats[id] = value
-              constantIntegerViewByID[id] = nativeSwiftIntegerView(value)
+              constantIntegerViewByID[id] = RcFloatConversion.integerView(value)
             }
             numericConstants.append(.float(id: id, value: value))
           }
@@ -1376,11 +1379,14 @@ enum NativeSwiftDocumentDecoder {
         let x = try input.word("draw text x")
         let y = try input.word("draw text y")
         let rtl = Int(try input.u8("draw text rtl"))
+        // Drawn as anchored text with no pan: x at the start of the text, and the id-0 NaN
+        // `panY` that keeps y as the baseline (`NativeSwiftAnchoredText.baseline`).
         try drawingNode().commands.append(
           ParsedDrawCommand(
             kind: NativeSwiftDrawKind.text,
-            words: [x, y, Float(-1).bitPattern, Float(-1).bitPattern],
-            paint: paint, textID: textID, textStart: start, textEnd: end, textFlags: rtl))
+            words: [x, y, Float(-1).bitPattern, Float.nan.bitPattern],
+            paint: paint, textID: textID, textStart: start, textEnd: end, textFlags: rtl,
+            nanSentinelIndices: [3]))
       case NativeSwiftWireOpcode.drawTextAnchored:
         let textID = try input.int("draw anchored text id")
         let words = try (0..<4).map { _ in try input.word("draw anchored text value") }
@@ -1727,7 +1733,7 @@ enum NativeSwiftDocumentDecoder {
           }
           if !imageSizeIDs.contains(floatID) {
             floats[floatID] = value
-            constantIntegerViewByID[floatID] = nativeSwiftIntegerView(value)
+            constantIntegerViewByID[floatID] = RcFloatConversion.integerView(value)
           }
           numericConstants.append(.float(id: floatID, value: value))
         }
@@ -2280,7 +2286,7 @@ enum NativeSwiftDocumentDecoder {
         let size = Float(
           type == NativeSwiftImageAttributeType.width ? image.width : image.height)
         floats[outputID] = size
-        constantIntegerViewByID[outputID] = nativeSwiftIntegerView(size)
+        constantIntegerViewByID[outputID] = RcFloatConversion.integerView(size)
         imageSizeIDs.insert(outputID)
         resolutionSteps.append(.imageSize(id: outputID, value: size))
       case NativeSwiftWireOpcode.layoutRoot:  // Root
@@ -3435,7 +3441,8 @@ enum NativeSwiftDocumentDecoder {
     }
     return ParsedDocument(
       width: width, height: height, density: density, densityBehavior: densityBehavior,
-      measureVersion: measureVersion, root: root, nodes: nodes, texts: texts, floats: floats,
+      declaredMeasureVersion: measureVersion, root: root, nodes: nodes, texts: texts,
+      floats: floats,
       colors: colors, integers: integers, numericConstants: numericConstants,
       resolutionSteps: resolutionSteps, integerExpressions: integerExpressions,
       namedVariables: namedVariables, expressions: expressions,
