@@ -15,6 +15,45 @@ enum RemoteComponentVisibility {
     }
   }
 
+  /// `edges` of a component with `modifiers`: no view when one is constantly gone, and maybe no
+  /// view when one is decided while playing.
+  static func spacingEdges(
+    _ edges: RemoteSpacingEdges, visibleAs modifiers: [RemoteModifierElement]
+  ) -> RemoteSpacingEdges {
+    let visibilities = modifiers.compactMap(visibility(of:))
+    if visibilities.contains(gone) {
+      return RemoteSpacingEdges(leading: [.absent], trailing: [.absent])
+    }
+    let shown = [ComponentVisibility.visible, ComponentVisibility.invisible]
+      .map { RemoteInt(Int($0)) }
+    guard !visibilities.allSatisfy(shown.contains) else { return edges }
+
+    return RemoteSpacingEdges(
+      leading: edges.leading.union(.absent), trailing: edges.trailing.union(.absent))
+  }
+
+  /// What the box of an aligned frame takes from `modifier`, one of its view's: its place in depth,
+  /// and being gone. The box stays for a view that is only hidden.
+  static func onEnclosingFrame(_ modifier: RemoteModifierElement) -> RemoteModifierElement? {
+    switch modifier {
+    case .visibility(.gone), .visibleIf, .zIndex: modifier
+    // A value that is no visibility plays as gone, so only these two keep the box.
+    case .visibilityVariable(let variable):
+      .visibleIf(
+        value(of: variable) == RemoteInt(Int(ComponentVisibility.visible))
+          || value(of: variable) == RemoteInt(Int(ComponentVisibility.invisible)))
+    default: nil
+    }
+  }
+
+  /// Whether a view with `modifier` may be invisible and still keep its place.
+  static func mayHide(_ modifier: RemoteModifierElement) -> Bool {
+    switch modifier {
+    case .visibility(.invisible), .visibilityVariable: true
+    default: false
+    }
+  }
+
   /// The variable's live visibility.
   static func value(of variable: RemoteVariable<RemoteVisibility>) -> RemoteInt {
     RemoteInt(node: .variable(name: variable.name, declaration: .visibility(variable.defaultValue)))

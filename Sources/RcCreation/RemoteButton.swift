@@ -47,7 +47,7 @@ public struct RemoteButton<Label: RemoteView>: RemoteView {
         .accessibilityElement(children: .combine)
         .accessibilityRole(.button)
       if environment.isEnabled {
-        styled.onTapGesture(button.actions)
+        RemoteModifiedContent(content: styled, modifier: .tap(button.actions, isButton: true))
       } else {
         styled
       }
@@ -116,6 +116,7 @@ struct RemoteStyledButton: RemoteView, RemotePrimitive {
   let configuration: RemoteButtonStyleConfiguration
 
   func write(to writer: RemoteWriter) throws(RemoteEncodingError) {
+    if style is RemotePlainButtonStyle { return try writer.writePlainButton(configuration.label) }
     try writer.write(try installedBody(of: style, by: writer))
   }
 

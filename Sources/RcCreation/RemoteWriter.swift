@@ -5,7 +5,8 @@ import RcWireOperations
 ///
 /// Values a view reads (text, variables, expressions, colours) are declared in their own list,
 /// written between the header and the root, so every id is defined before it is read and each
-/// distinct value is declared once however many views read it.
+/// distinct value is declared once however many views read it. A canvas's size is the exception:
+/// it is bound in the body, after any expression over it (`size.center`) is declared.
 package final class RemoteWriter {
   /// Pixels per point.
   let displayScale: Float
@@ -16,7 +17,7 @@ package final class RemoteWriter {
   private(set) var nextDataID = IdEncoding.startId
   private var nextComponentID: Int32 = 0
 
-  private var textIDs: [String: Int32] = [:]
+  private var textIDs: [ByteExactText: Int32] = [:]
   private var floatIDs: [RemoteFloat.Node: Int32] = [:]
   private var stringIDs: [RemoteString.Node: Int32] = [:]
   private var intIDs: [Int32: Int32] = [:]
@@ -63,14 +64,30 @@ package final class RemoteWriter {
   }
 
   /// The modifiers the next built-in view applies, outermost first.
-  private var pendingModifiers: [RemoteModifierElement] = []
+  var pendingModifiers: [RemoteModifierElement] = []
   /// The layouts enclosing the view being written, innermost last.
-  private var parents: [ParentKind] = []
+  private var parents: [OpenComponent] = []
   /// The size of the canvas being drawn, as the ids of its `ComponentValue`s.
   private var canvasSize: (width: Int32, height: Int32)?
 
+  /// A component whose children are being written.
+  private struct OpenComponent {
+    let kind: ParentKind
+    /// Whether it is a row that puts SwiftUI's own gaps between its children.
+    var spacesAutomatically = false
+    /// Whether it or a component around it is such a row, so that its children's edges matter.
+    var isInAutomaticRow = false
+    /// The edges of the children written so far.
+    var childEdges: [RemoteSpacingEdges] = []
+    /// Whether it is the box of an aligned frame. The view in it then reports its own sides, and the
+    /// outermost box applies every modifier to them, as on a view without boxes.
+    var isAlignedFrame = false
+    /// How many of the outermost waiting modifiers belong to the button whose label is written.
+    var buttonModifiers = 0
+  }
+
   enum ParentKind {
-    case root, horizontalStack, verticalStack, zStack, leaf
+    case root, horizontalStack, verticalStack, zStack, leaf, spacer
     /// A box the writer adds around one view (a switch's states, an outer modifier box) where
     /// SwiftUI has no view, so a spacer inside still belongs to the enclosing stack.
     case wrapper
@@ -132,10 +149,10 @@ package final class RemoteWriter {
   }
 
   /// The id of the text constant `value`, declared on first use.
-  func textID(_ value: String) -> Int32 {
+  func textID(_ value: ByteExactText) -> Int32 {
     if let id = textIDs[value] { return id }
     let id = newDataID()
-    declare(.textData(TextData(textId: id, text: value)))
+    declare(.textData(TextData(textId: id, text: value.text)))
     textIDs[value] = id
     return id
   }
@@ -183,7 +200,8 @@ package final class RemoteWriter {
     case .scroll(let position, let value):
       let pixels = RemoteFloat.Node.declared(scrollIDs(position).id(value))
       id = try floatID(
-        displayScale == 1 ? pixels : .binary(.divide, pixels, .constant(displayScale)))
+        displayScale == 1
+          ? pixels : .binary(.divide, pixels, .constant(BitExactFloat(displayScale))))
     case .integerView(let integer):
       // The integer's own id: the players publish its value as a float too. A float read as an
       // integer shares the float's id, so it is copied by an `IntegerExpression` first, whose
@@ -195,7 +213,7 @@ package final class RemoteWriter {
       }
     case .constant(let literal):
       id = newDataID()
-      declare(.floatConstant(FloatConstant(id: id, value: literal)))
+      declare(.floatConstant(FloatConstant(id: id, value: literal.number)))
     case .variable(let name, let defaultValue):
       let firstDefault = try floatDefault(name, defaultValue)
       // The format has no non-finite constant: a NaN reads as an id, infinity is rejected.
@@ -222,7 +240,7 @@ package final class RemoteWriter {
     throws(RemoteEncodingError)
   {
     switch node {
-    case .constant(let literal): words.append(try Self.finite(literal))
+    case .constant(let literal): words.append(try Self.finite(literal.number))
     case .variable, .declared, .system, .canvasSize, .canvasPixels, .scroll, .integerView, .state:
       words.append(Self.reference(try floatID(node)))
     case .unary(let operation, let operand):
@@ -247,7 +265,7 @@ package final class RemoteWriter {
     switch node {
     case .canvasPixels(let axis): return .declared(try axisID(axis))
     case .canvasSize(let axis):
-      return .binary(.divide, .declared(try axisID(axis)), .constant(displayScale))
+      return .binary(.divide, .declared(try axisID(axis)), .constant(BitExactFloat(displayScale)))
     case .constant, .variable, .system, .declared, .scroll, .state: return node
     case .integerView(let integer): return .integerView(try resolvingCanvasSize(integer))
     case .unary(let operation, let operand):
@@ -306,6 +324,8 @@ package final class RemoteWriter {
       let second = try stringID(RemoteString(node: rhs))
       id = newDataID()
       declare(.textMerge(TextMerge(textId: id, srcId1: first, srcId2: second)))
+    case .select(let condition, let ifTrue, let ifFalse):
+      id = try selectTextID(condition: condition, ifTrue: ifTrue, ifFalse: ifFalse)
     }
     stringIDs[value.node] = id
     return id
@@ -411,6 +431,9 @@ package final class RemoteWriter {
   /// An integer id's long form, as the integer actions take it (`IdEncoding.longIdOffset` + id).
   private static func longID(_ id: Int32) -> Int64 { IdEncoding.longIdOffset + Int64(id) }
 
+  /// The non-zero levels of an 8-bit alpha: this factor makes any visible alpha opaque.
+  private static let eightBitAlphaLevels: Double = 255
+
   enum ResolvedColor {
     case literal(Int32)
     case id(Int32)
@@ -438,9 +461,13 @@ package final class RemoteWriter {
       let red = channel(ColorAttribute.colorRed)
       let green = channel(ColorAttribute.colorGreen)
       let blue = channel(ColorAttribute.colorBlue)
-      let alpha = try floatID(
-        (RemoteFloat(node: .declared(channel(ColorAttribute.colorAlpha)))
-          * RemoteFloat(factor)).node)
+      // A larger factor draws nothing more, and could overflow a wire float.
+      let wireFactor = min(max(factor, 0), Self.eightBitAlphaLevels)
+      let faded =
+        RemoteFloat(node: .declared(channel(ColorAttribute.colorAlpha))) * RemoteFloat(wireFactor)
+      // AndroidX packs the alpha byte unclamped, so a factor that can leave 0...1 is clamped here.
+      let clampedOpacity = (0...1).contains(wireFactor) ? faded : faded.clamped(to: 0...1)
+      let alpha = try floatID(clampedOpacity.node)
       // The alpha's id is written in the mode word's upper 16 bits.
       guard alpha <= Int32(UInt16.max) else {
         throw RemoteEncodingError.integerOutOfRange(Int(alpha))
@@ -510,7 +537,7 @@ package final class RemoteWriter {
   /// The root: every view of the document, under `RootLayout`.
   func writeRoot(_ content: any RemoteView) throws(RemoteEncodingError) {
     emit(.rootLayout(RootLayout(componentId: newComponentID())))
-    parents.append(.root)
+    parents.append(OpenComponent(kind: .root))
     try write(content)
     parents.removeLast()
     emit(.containerEnd(ContainerEnd()))
@@ -520,12 +547,35 @@ package final class RemoteWriter {
   /// then two `ContainerEnd`s, as AndroidX's writer shapes a component.
   func writeLayout<Content: RemoteStackContent>(
     _ layout: WireOperation, kind: ParentKind, content: Content, rowGap: Double = 0,
-    flexibleMembers members: FlexibleMembers? = nil, drawBehind: DrawBehind? = nil
+    flexibleMembers members: FlexibleMembers? = nil, drawBehind: DrawBehind? = nil,
+    spacesAutomatically: Bool = false
+  ) throws(RemoteEncodingError) {
+    let isImage = if case .imageLayout = layout { true } else { false }
+    try inAlignedFrames(isImage: isImage) { () throws(RemoteEncodingError) in
+      let sharing = Self.stackAxisIsWidth(kind).map { isWidth in
+        (members ?? flexibleMembers(content, alongWidth: isWidth)).sharing
+      }
+      try writeComponent(
+        layout, kind: kind, rowGap: rowGap, sharing: sharing, drawBehind: drawBehind,
+        spacesAutomatically: spacesAutomatically
+      ) { () throws(RemoteEncodingError) in try write(content) }
+    }
+  }
+
+  /// Writes `layout` with the waiting modifiers, and `body` as its children. A row or column
+  /// passes `sharing`, how many of them share its leftover space. The box of an aligned frame passes
+  /// `framedModifiers`, all that waited for its view, which decide how a row spaces it.
+  func writeComponent(
+    _ layout: WireOperation, kind: ParentKind, rowGap: Double = 0, sharing: Int? = nil,
+    drawBehind: DrawBehind? = nil, spacesAutomatically: Bool = false,
+    framedModifiers: [RemoteModifierElement]? = nil,
+    body writeChildren: () throws(RemoteEncodingError) -> Void
   ) throws(RemoteEncodingError) {
     let saved = pendingModifiers
     let modifiers = takeModifiers()
     defer { pendingModifiers = saved }
 
+    let bodyIndex = body.count
     emit(layout)
     try writeModifiers(modifiers)
     // The draw-behind marker is the component's innermost modifier: its drawing covers the
@@ -534,19 +584,93 @@ package final class RemoteWriter {
     let contentID = newComponentID()
     emit(.layoutContent(LayoutContent(componentId: contentID)))
     try writeDrawBehind(drawBehind.map { [$0] } ?? [], contentID: contentID)
-    parents.append(kind)
+    let isInAutomaticRow = spacesAutomatically || parents.last?.isInAutomaticRow == true
+    parents.append(
+      OpenComponent(
+        kind: kind, spacesAutomatically: spacesAutomatically, isInAutomaticRow: isInAutomaticRow,
+        isAlignedFrame: framedModifiers != nil))
     if kind == .horizontalStack { rowGaps.append((try pixels(rowGap), 0)) }
-    let stackAxisIsWidth = Self.stackAxisIsWidth(kind)
-    if let stackAxisIsWidth {
-      let members = members ?? flexibleMembers(content, alongWidth: stackAxisIsWidth)
-      stackFlexibleMembers.append(members.sharing)
-    }
-    try write(content)
-    if stackAxisIsWidth != nil { stackFlexibleMembers.removeLast() }
+    if let sharing { stackFlexibleMembers.append(sharing) }
+    try writeChildren()
+    if sharing != nil { stackFlexibleMembers.removeLast() }
     if kind == .horizontalStack { rowGaps.removeLast() }
-    parents.removeLast()
+    let closed = parents.removeLast()
     emit(.containerEnd(ContainerEnd()))
     emit(.containerEnd(ContainerEnd()))
+    try addChild(
+      // `saved` leaves out the row's gap padding, which is not the author's.
+      edges: .spacingEdges(
+        of: kind, childEdges: closed.childEdges,
+        modifiedBy: childModifiers(framedModifiers ?? saved)),
+      startingAt: bodyIndex)
+  }
+
+  /// Records `edges` as the open component's next child. An automatic row also inserts a gap box at
+  /// `bodyIndex`, where that child starts, when SwiftUI would space it from the one before.
+  private func addChild(edges: @autoclosure () -> RemoteSpacingEdges, startingAt bodyIndex: Int)
+    throws(RemoteEncodingError)
+  {
+    guard let row = parents.indices.last, parents[row].isInAutomaticRow else { return }
+    let edges = edges()
+    // A stack looks past a child that is no view; the writer's box counts it, as one of its states.
+    if parents[row].kind != .wrapper, edges.leading == [.absent] { return }
+    let previous = parents[row].childEdges.last
+    parents[row].childEdges.append(edges)
+    // A side that may be anything else takes no gap: a box could not follow it while playing.
+    guard parents[row].spacesAutomatically, previous?.trailing.isAlwaysSpaced == true,
+      edges.leading.isAlwaysSpaced
+    else { return }
+
+    // What `RemoteSpacer(length:)` writes in a row.
+    let box = BoxLayout(
+      componentId: newComponentID(), animationId: IdEncoding.noId,
+      horizontalPositioning: BoxLayout.start, verticalPositioning: BoxLayout.top)
+    let width = WidthModifierOperation(
+      type: WidthModifierOperation.exact,
+      value: try pixels(RemoteSpacingEdges.standardSpacing))
+    body.insert(
+      contentsOf: [
+        .boxLayout(box), .widthModifierOperation(width),
+        .layoutContent(LayoutContent(componentId: newComponentID())),
+        .containerEnd(ContainerEnd()), .containerEnd(ContainerEnd()),
+      ], at: bodyIndex)
+  }
+
+  /// Writes a plain button's `label`. In an automatic row the button has the edges of an `HStack`
+  /// around its label, as in SwiftUI, although no component is written for it.
+  func writePlainButton(_ label: AnyRemoteView) throws(RemoteEncodingError) {
+    guard let stack = parents.indices.last, parents[stack].isInAutomaticRow else {
+      return try write(label)
+    }
+    let bodyIndex = body.count
+    let (spacesAutomatically, buttonModifiers) = (
+      parents[stack].spacesAutomatically, parents[stack].buttonModifiers
+    )
+    let button = RemoteSpacingEdges.spacingEdges(
+      of: .leaf, childEdges: [], modifiedBy: childModifiers(pendingModifiers))
+    // A gap box between the label's own views would stay when the button is gone.
+    if button.leading.contains(.absent) { parents[stack].spacesAutomatically = false }
+    var labelEdges: [RemoteSpacingEdges] = []
+    swap(&parents[stack].childEdges, &labelEdges)
+    parents[stack].buttonModifiers = pendingModifiers.count
+    try write(label)
+    swap(&parents[stack].childEdges, &labelEdges)
+    parents[stack].spacesAutomatically = spacesAutomatically
+    parents[stack].buttonModifiers = buttonModifiers
+
+    try addChild(
+      edges: .spacingEdges(
+        of: .horizontalStack, childEdges: labelEdges, modifiedBy: childModifiers(pendingModifiers)),
+      startingAt: bodyIndex)
+  }
+
+  /// `modifiers` without those of the button whose label is being written. In the box of an aligned
+  /// frame, which applies them itself, only the scroll: a scroll view adds it inside its frames.
+  private func childModifiers(_ modifiers: [RemoteModifierElement]) -> [RemoteModifierElement] {
+    if parents.last?.isAlignedFrame == true {
+      return modifiers.filter { if case .scroll = $0 { true } else { false } }
+    }
+    return Array(modifiers.dropFirst(parents.last?.buttonModifiers ?? 0))
   }
 
   /// Each open row's gap, in pixels, and how many children it has written.
@@ -556,7 +680,7 @@ package final class RemoteWriter {
 
   /// The gap, in pixels, a row writes as leading padding on the child written next; `nil` for none.
   private var pendingRowGap: Float? {
-    guard parents.last == .horizontalStack, let gaps = rowGaps.last,
+    guard parents.last?.kind == .horizontalStack, let gaps = rowGaps.last,
       gaps.children > 0, gaps.gap > 0
     else { return nil }
 
@@ -576,7 +700,7 @@ package final class RemoteWriter {
     if let gap = pendingRowGap {
       modifiers.insert(.padding(RemoteEdgeInsets(leading: RemoteFloat(gap / displayScale))), at: 0)
     }
-    if parents.last == .horizontalStack, let last = rowGaps.indices.last {
+    if parents.last?.kind == .horizontalStack, let last = rowGaps.indices.last {
       rowGaps[last].children += 1
     }
     return modifiers
@@ -592,7 +716,7 @@ package final class RemoteWriter {
     let background = RoundedBackgroundBox(
       drawBehind: DrawBehind(color: color, cornerRadius: try pixels(cornerRadius)), content: content
     )
-    try writeInOuterBox(content: background)
+    try writeInOuterBox(alignment: waitingFramePlacing, content: background)
   }
 
   /// `content`, with the modifiers waiting for it (and a row's gap) on a box around it rather than
@@ -610,17 +734,14 @@ package final class RemoteWriter {
   func writeAlignedBox(
     alignment: RemoteAlignment, kind: ParentKind, content: some RemoteStackContent
   ) throws(RemoteEncodingError) {
-    let box = BoxLayout(
+    try writeLayout(.boxLayout(box(at: alignment)), kind: kind, content: content)
+  }
+
+  func box(at alignment: RemoteAlignment) -> BoxLayout {
+    BoxLayout(
       componentId: newComponentID(), animationId: IdEncoding.noId,
       horizontalPositioning: alignment.horizontal.wire,
       verticalPositioning: alignment.vertical.wire)
-    try writeLayout(.boxLayout(box), kind: kind, content: content)
-  }
-
-  func centeredBox() -> BoxLayout {
-    BoxLayout(
-      componentId: newComponentID(), animationId: IdEncoding.noId,
-      horizontalPositioning: BoxLayout.center, verticalPositioning: BoxLayout.center)
   }
 
   /// A box that fills the space it is offered on every axis its frame does not fix, painted
@@ -628,34 +749,36 @@ package final class RemoteWriter {
   func writeFillingBox(background: RemoteColor) throws(RemoteEncodingError) {
     try withModifier(.background(background, .rectangle)) { () throws(RemoteEncodingError) in
       try withFillOnFreeAxes { () throws(RemoteEncodingError) in
-        try writeBox()
+        try writeBox(kind: .leaf)
       }
     }
   }
 
-  private func writeBox() throws(RemoteEncodingError) {
+  private func writeBox(kind: ParentKind) throws(RemoteEncodingError) {
     let layout = BoxLayout(
       componentId: newComponentID(), animationId: IdEncoding.noId,
       horizontalPositioning: BoxLayout.start, verticalPositioning: BoxLayout.top)
-    try writeLayout(.boxLayout(layout), kind: .zStack, content: EmptyRemoteView())
+    try writeLayout(.boxLayout(layout), kind: kind, content: EmptyRemoteView())
   }
 
-  /// Runs `body` with a fill on each axis the waiting frame modifiers leave free. A fill applies
-  /// innermost, so a frame or weight from outside still decides the size.
+  /// Runs `body`, in the boxes of its aligned frames, with a fill on each axis the waiting frames
+  /// leave free. A fill is innermost, so a frame or weight from outside still decides the size.
   private func withFillOnFreeAxes(_ body: () throws(RemoteEncodingError) -> Void)
     throws(RemoteEncodingError)
   {
-    var fixed = pendingFrameAxes { _ in true }
-    let isWeighted = pendingModifiers.contains { modifier in
-      if case .flexWeight = modifier { true } else { false }
+    try inAlignedFrames(isImage: false) { () throws(RemoteEncodingError) in
+      var fixed = pendingFrameAxes { _ in true }
+      let isWeighted = pendingModifiers.contains { modifier in
+        if case .flexWeight = modifier { true } else { false }
+      }
+      if isWeighted, let weightAxisIsWidth = Self.stackAxisIsWidth(parents.last?.kind) {
+        // A flex weight sizes its stack's axis.
+        if weightAxisIsWidth { fixed.width = true } else { fixed.height = true }
+      }
+      if fixed.width && fixed.height { return try body() }
+      try withModifier(
+        .frame(width: fixed.width ? nil : .fill(1), height: fixed.height ? nil : .fill(1)), body)
     }
-    if isWeighted, let weightAxisIsWidth = Self.stackAxisIsWidth(parents.last) {
-      // A flex weight sizes its stack's axis.
-      if weightAxisIsWidth { fixed.width = true } else { fixed.height = true }
-    }
-    if fixed.width && fixed.height { return try body() }
-    try withModifier(
-      .frame(width: fixed.width ? nil : .fill(1), height: fixed.height ? nil : .fill(1)), body)
   }
 
   /// The axes a waiting `.frame` modifier sets with a length `counts` accepts.
@@ -663,7 +786,7 @@ package final class RemoteWriter {
     -> (width: Bool, height: Bool)
   {
     var axes = (width: false, height: false)
-    for case .frame(let width, let height) in pendingModifiers {
+    for case .frame(let width, let height, _, _) in pendingModifiers {
       axes.width = axes.width || width.map(counts) == true
       axes.height = axes.height || height.map(counts) == true
     }
@@ -807,19 +930,26 @@ package final class RemoteWriter {
   func writeSpacer(length: RemoteFloat?, minLength: Double) throws(RemoteEncodingError) {
     guard minLength >= 0, minLength.isFinite else { throw .invalidSpacerMinLength(minLength) }
 
-    let axisIsWidth = Self.stackAxisIsWidth(parents.last)
+    // A box around a spacer would not carry its share of the stack.
+    let saved = pendingModifiers
+    defer { pendingModifiers = saved }
+    pendingModifiers = saved.map { modifier in
+      guard case .frame(let width, let height, _, _) = modifier else { return modifier }
+      return .frame(width: width, height: height)
+    }
+    let axisIsWidth = Self.stackAxisIsWidth(parents.last?.kind)
     var modifiers: [RemoteModifierElement]
     switch (axisIsWidth, length) {
     case (true?, let length?): modifiers = [.frame(width: .exact(length), height: nil)]
     case (false?, let length?): modifiers = [.frame(width: nil, height: .exact(length))]
     case (nil, let length?): modifiers = [.frame(width: .exact(length), height: .exact(length))]
-    // Outside a stack there is nothing to share: the spacer takes what it is offered.
-    case (nil, nil): modifiers = [.frame(width: .fill(1), height: .fill(1))]
-    case (_?, nil): modifiers = [.flexWeight(1)]
+    // A weight, not a frame, which would space it as the author's own frame does.
+    case (_, nil): modifiers = [.flexWeight(1)]
     }
     if length == nil {
       // The minimum follows the nearest stack, as SwiftUI's `if` and modifiers add no view.
-      let nearestStackAxisIsWidth = Self.stackAxisIsWidth(parents.last { $0 != .wrapper })
+      let nearestStackAxisIsWidth = Self.stackAxisIsWidth(
+        parents.last { $0.kind != .wrapper }?.kind)
       // In a box inside a stack the spacer shares nothing with the stack's other children.
       let flexibleMembersInStack =
         if nearestStackAxisIsWidth == nil { 1 } else { stackFlexibleMembers.last ?? 1 }
@@ -834,7 +964,9 @@ package final class RemoteWriter {
         modifiers.append(.minimumSize(width: minimum.width, height: minimum.height))
       }
     }
-    try withModifiers(modifiers) { () throws(RemoteEncodingError) in try writeBox() }
+    try withModifiers(modifiers) { () throws(RemoteEncodingError) in
+      try writeBox(kind: .spacer)
+    }
   }
 
   /// A flexible spacer's minimum per axis, in points (`nil`: none). Only a stack's sole flexible
@@ -891,18 +1023,17 @@ package final class RemoteWriter {
       let modifiers = takeModifiers()
       defer { pendingModifiers = saved }
 
+      let bodyIndex = body.count
       emit(.canvasLayout(CanvasLayout(componentId: canvasID, animationId: IdEncoding.noId)))
       try writeModifiers(modifiers)
-      let layoutContentID = newComponentID()
-      emit(.layoutContent(LayoutContent(componentId: layoutContentID)))
-      emit(.canvasContent(CanvasContent(componentId: newComponentID())))
+      emit(.layoutContent(LayoutContent(componentId: newComponentID())))
+      let drawingID = newComponentID()
+      emit(.canvasContent(CanvasContent(componentId: drawingID)))
 
-      // The size a drawing reads is the canvas's content area, bound as AndroidX binds a
-      // component's size: to its `LayoutContent`.
       if commands.contains(where: \.readsCanvasSize) {
         canvasSize = (
-          componentValue(ComponentValue.width, layoutContentID),
-          componentValue(ComponentValue.height, layoutContentID)
+          drawingSize(ComponentValue.width, of: drawingID),
+          drawingSize(ComponentValue.height, of: drawingID)
         )
       }
       defer { canvasSize = nil }
@@ -919,6 +1050,9 @@ package final class RemoteWriter {
       emit(.containerEnd(ContainerEnd()))
       emit(.containerEnd(ContainerEnd()))
       emit(.containerEnd(ContainerEnd()))
+      try addChild(
+        edges: .spacingEdges(of: .leaf, childEdges: [], modifiedBy: childModifiers(saved)),
+        startingAt: bodyIndex)
     }
   }
 
@@ -961,6 +1095,14 @@ package final class RemoteWriter {
           pathData: words)))
     pathIDs[path] = id
     return id
+  }
+
+  /// The id of one dimension of the open `CanvasContent`: a canvas's size without its padding.
+  private func drawingSize(_ type: Int32, of drawingID: Int32) -> Int32 {
+    let sizeID = newDataID()
+    // Not a declaration: AndroidX finds only a component it has read (CoreDocument.java:1564-1572).
+    emit(.componentValue(ComponentValue(type: type, componentId: drawingID, valueId: sizeID)))
+    return sizeID
   }
 
   private func componentValue(_ type: Int32, _ componentID: Int32) -> Int32 {
@@ -1116,7 +1258,7 @@ package final class RemoteWriter {
 
   private func write(_ modifier: RemoteModifierElement) throws(RemoteEncodingError) {
     switch modifier {
-    case .frame(let width, let height):
+    case .frame(let width, let height, _, _):
       if let width {
         let (type, value) = try dimension(
           width, exact: WidthModifierOperation.exact, fill: WidthModifierOperation.fill)
@@ -1131,15 +1273,19 @@ package final class RemoteWriter {
       guard weight > 0, weight.isFinite else {
         throw RemoteEncodingError.invalidFlexWeight(weight)
       }
-      // Only a stack's builder accepts a flex-weighted view, so the parent is a stack.
-      if Self.stackAxisIsWidth(parents.last) == false {
-        emit(
-          .heightModifierOperation(
-            HeightModifierOperation(type: HeightModifierOperation.weight, value: Float(weight))))
-      } else {
+      // Only a stack's builder accepts a flex-weighted view; elsewhere it is a plain spacer's,
+      // which takes what it is offered.
+      switch Self.stackAxisIsWidth(parents.last?.kind) {
+      case true?:
         emit(
           .widthModifierOperation(
             WidthModifierOperation(type: WidthModifierOperation.weight, value: Float(weight))))
+      case false?:
+        emit(
+          .heightModifierOperation(
+            HeightModifierOperation(type: HeightModifierOperation.weight, value: Float(weight))))
+      case nil:
+        try write(.frame(width: .fill(1), height: .fill(1)))
       }
     case .minimumSize(let width, let height):
       // AndroidX's `widthIn` writes an open maximum as the largest float (`WidthInModifier.kt:34`
@@ -1205,7 +1351,7 @@ package final class RemoteWriter {
       emit(.zIndexModifierOperation(ZIndexModifierOperation(value: try Self.finite(Float(value)))))
     case .visibility, .visibilityVariable, .visibleIf:
       preconditionFailure("visibility modifiers merge into one ComponentVisibility")
-    case .tap(let actions):
+    case .tap(let actions, _):
       // Resolve every id first: a declaration never lands inside the click container, but the
       // ids it needs must exist before the actions are emitted.
       let resolved = try actions.map { (action) throws(RemoteEncodingError) -> WireOperation? in
@@ -1236,7 +1382,7 @@ package final class RemoteWriter {
     case .literal:
       guard case .fixed(let value) = color.storage else { preconditionFailure() }
       return (
-        0, 0, (Float(value.red), Float(value.green), Float(value.blue), Float(value.opacity))
+        0, 0, (Float(value.red), Float(value.green), Float(value.blue), Float(value.clampedOpacity))
       )
     case .id(let id):
       return (colorRefFlag, id, (0, 0, 0, 0))
@@ -1249,7 +1395,7 @@ package final class RemoteWriter {
     case .host(let id):
       return .hostAction(HostAction(actionId: try Self.int32(id)))
     case .hostNamed(let name, let value):
-      let nameID = textID(name)
+      let nameID = textID(ByteExactText(name))
       let type: Int32
       let valueID: Int32
       switch value {
